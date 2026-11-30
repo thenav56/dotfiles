@@ -15,10 +15,14 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextView, Textarea, TextareaState } from "gpui-base";
-import { terminals, panes, focused, theme, shared, setShared, hc, notify, nextCommand, run } from "herdr";
+import { terminals, panes, spaces, focused, theme, shared, setShared, hc, notify, nextCommand, run, openOverlay, closeOverlay } from "herdr";
 
 const LABEL = "questions.round";
 const DISCUSS_LABEL = "questions.discuss"; // on a Discuss fork: {target, round, qid}
+// A fork's floating window: fork address -> {id, tab, hidden?}. Shared with
+// mods/discuss-bar, which closes the window (and clears this) when another tab
+// is shown; syncWindows() reopens it when its tab is shown again.
+const WINDOWS = "questions.windows";
 const WRAP_UP = "Wrap up: post the discussion summary for the main session now (herdr-ask --discussion), as your instructions say.";
 const STORE = "questions";
 const KEEP_ROUNDS = 12;
@@ -62,6 +66,14 @@ function roundOf(term) {
 }
 
 const termByAddress = (address) => terminals().find((t) => t.address === address) ?? null;
+const shownTab = () => spaces().find((s) => s.active)?.tabs.find((t) => t.active)?.id ?? null;
+const windows = () => shared(WINDOWS) ?? {};
+function setWin(address, value) {
+  const all = { ...windows() };
+  if (value) all[address] = value;
+  else delete all[address];
+  setShared(WINDOWS, all);
+}
 const answered = (a) => Boolean(a && (a.accept || (a.text ?? "").trim()));
 const answerText = (a) => {
   const text = (a.text ?? "").trim();
@@ -85,8 +97,9 @@ export default class Questions extends View {
     this.collected = new Set(); // fork addresses whose summary was taken
     cx.timer.every(2000, () => this.flush());
     cx.timer.every(600, (cx) => this.collectDiscussions(cx));
-    this.pendingShow = null; // {address, until}: a fork to give a pane once the app sees it
+    this.pendingShow = null; // {address, until}: a fork to show once the app sees it
     cx.timer.every(150, (cx) => this.showPending(cx));
+    cx.timer.every(300, () => this.syncWindows());
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
@@ -323,14 +336,58 @@ export default class Questions extends View {
     }) ?? null;
   }
 
-  // Shows a fork in a pane below this panel (in the agent's tab), or focuses
-  // the pane it already has.
+  // The tab the agent (and so its forks' windows) lives in.
+  agentTab() {
+    return panes().find((p) => p.terminal === this.target?.address)?.tab ?? null;
+  }
+
+  // Shows a fork in a floating window over the agent's tab (or focuses the
+  // pane it already has, e.g. one given with terminal.keep). The window's
+  // terminal can't be focused from here (pane.focus: "no such pane"); a click does.
+  // Reopening replaces an open window in its place (same key), so this also
+  // recovers one a layout switch closed.
   showFork(address) {
     if (panes().some((p) => p.terminal === address)) return run("pane.focus", { terminal: address });
-    const tab = panes().find((p) => p.terminal === this.target?.address)?.tab;
-    const panel = panes().find((p) => p.mod === "questions" && p.tab === tab);
-    if (panel) run("pane.focus", { pane: panel.pane });
-    run("terminal.keep", { terminal: address, place: "down" });
+    const tab = this.agentTab();
+    const d = discussOf(termByAddress(address));
+    const q = this.history().find((r) => r.id === d?.round)?.questions.find((x) => x.id === d?.qid);
+    const id = openOverlay({
+      kind: "window",
+      key: `questions-discuss:${address}`,
+      width: 0.6,
+      height: 0.65,
+      layout: {
+        type: "column",
+        children: [
+          { type: "block", size: { px: 30 }, content: { mod: "discuss-bar", props: { terminal: address, tab, qid: d?.qid ?? "", title: q?.title ?? "" } } },
+          { type: "block", content: { terminal: address } },
+        ],
+      },
+    });
+    setWin(address, { id, tab });
+  }
+
+  // Keeps forks' windows to the agent's tab: reopens them when it's shown, closes them when it isn't (discuss-bar does that
+  // too, in case this panel isn't running then), and forgets ended forks.
+  syncWindows() {
+    const all = windows();
+    const live = new Set(terminals().map((t) => t.address));
+    for (const address of Object.keys(all)) if (live.size && !live.has(address)) setWin(address, null);
+    if (!this.target) return;
+    const tab = this.agentTab();
+    const shown = shownTab();
+    if (!tab || !shown) return;
+    for (const t of terminals()) {
+      const d = discussOf(t);
+      if (!d || d.target !== this.target.address || this.collected.has(t.address)) continue;
+      if (panes().some((p) => p.terminal === t.address)) continue;
+      const w = windows()[t.address];
+      if (shown === tab && !w) this.showFork(t.address);
+      else if (shown !== tab && w?.id) {
+        closeOverlay(w.id);
+        setWin(t.address, null);
+      }
+    }
   }
 
   showPending(cx) {
@@ -361,9 +418,11 @@ export default class Questions extends View {
     });
   }
 
-  // Close: end the fork without a summary (--rm takes its pane with it).
+  // Close: end the fork without a summary (--rm takes it away; its window
+  // closes when its terminal ends).
   endFork(cx, address) {
     this.summarizing.delete(address);
+    setWin(address, null);
     cx.spawn(async () => {
       await hc(["kill", address]).catch(() => null);
     });
@@ -405,7 +464,7 @@ export default class Questions extends View {
   }
 
   // Forks the agent's Claude session on its machine, in its folder, and shows
-  // the fork in a pane below the panel. The main session is untouched.
+  // the fork in a floating window over this tab. The main session is untouched.
   discuss(cx, round, q) {
     const running = this.forkFor(round, q.id);
     if (running) return this.showFork(running.address);
@@ -572,12 +631,12 @@ export default class Questions extends View {
           .gap(8)
           .child(div().flex_none().px(6).py(1).rounded(5).bg(t.raised).text_size(11.5).font_semibold().child(q.id))
           .child(div().flex_1().min_w(0).font_semibold().child(q.title ?? ""))
-          .when(live && !fork, (el) => el.child(this.smallButton(t, `q-discuss-${key}`, this.launching ? "Starting…" : "Discuss", (cx) => this.discuss(cx, round, q), "Talk it through in a fork of the agent's session, in a pane below")))
+          .when(live && !fork, (el) => el.child(this.smallButton(t, `q-discuss-${key}`, this.launching ? "Starting…" : "Discuss", (cx) => this.discuss(cx, round, q), "Talk it through in a fork of the agent's session, in a floating window over this tab")))
           .when(Boolean(fork), (el) =>
             this.summarizing.has(fork.address)
               ? el.child(div().flex_none().text_size(11).text_color(t.dim).child("summarizing…"))
               : el
-                  .child(this.smallButton(t, `q-show-${key}`, "Show", () => this.showFork(fork.address), "Focus the discussion pane"))
+                  .child(this.smallButton(t, `q-show-${key}`, "Show", () => this.showFork(fork.address), "Show the discussion window"))
                   .child(this.smallButton(t, `q-done-${key}`, "Done", (cx) => this.wrapUp(cx, fork.address), `Summarize the discussion into ${q.id}'s answer box (edit it there before Push), then end the fork`))
                   .child(this.smallButton(t, `q-close-${key}`, "Close", (cx) => this.endFork(cx, fork.address), "End the discussion without a summary")),
           )
