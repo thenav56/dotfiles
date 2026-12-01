@@ -82,7 +82,7 @@ export default class DiscussBar extends View {
       .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(title ?? ""))
       .child(this.button(t, "hide", "Hide", "Hide this window; Show on the question card brings it back", () => this.close({ tab, hidden: true })))
       .child(
-        this.button(t, "done", this.wrapping ? "summarizing…" : "Done", `Summarize into ${qid}'s answer box, then end the fork`, (cx) => {
+        this.button(t, "done", this.wrapping ? "summarizing…" : "Summarize", `Summarize into ${qid}'s answer box, then end the fork`, (cx) => {
           if (this.wrapping) return;
           this.wrapping = true;
           cx.spawn(async (cx) => {
@@ -96,7 +96,7 @@ export default class DiscussBar extends View {
         }),
       )
       .child(
-        this.button(t, "end", "✕", "End the discussion without a summary", (cx) => {
+        this.button(t, "end", "End", "End the discussion without a summary", (cx) => {
           setWin(terminal, null);
           cx.spawn(async () => {
             await hc(["kill", terminal]).catch(() => null);

@@ -23,11 +23,21 @@ Round JSON (stdin):
       {
         "id": "Q1",                             required, unique, no ":"
         "title": "Placement",                   short title
-        "body": "Markdown: context, choices",   optional
-        "recommended": "Split pane on a key"    optional; the panel offers Accept
+        "body": "Markdown: context",            optional
+        "options": [                            optional; the panel shows them as
+          "Split pane on a key",                one-click choices (a note can be
+          {"label": "Floating window",          added). Strings or {label, desc}
+           "desc": "Markdown detail"}           with a unique label.
+        ],
+        "recommended": "Split pane on a key"    optional; the panel offers Accept.
+                                                Equal to an option's label, it
+                                                marks that option instead.
       }
     ]
   }
+
+Prefer `options` for multiple-choice questions over listing the choices in
+`body`: the person answers with one click.
 
 The round also records the agent's Claude session ($CLAUDE_CODE_SESSION_ID),
 config dir ($CLAUDE_CONFIG_DIR) and folder, so the panel's Discuss button can
@@ -56,6 +66,27 @@ def die(msg: str, code: int = 1) -> None:
     sys.exit(code)
 
 
+def options_of(qid: str, raw) -> list[dict]:
+    if not isinstance(raw, list) or not raw:
+        die(f"{qid}: `options` must be a non-empty list")
+    out = []
+    seen: set[str] = set()
+    for i, o in enumerate(raw, 1):
+        if isinstance(o, str):
+            o = {"label": o}
+        if not isinstance(o, dict) or not str(o.get("label") or "").strip():
+            die(f"{qid}: option {i} must be a string or an object with a `label`")
+        label = str(o["label"]).strip()
+        if label in seen:
+            die(f"{qid}: duplicate option {label!r}")
+        seen.add(label)
+        item = {"label": label}
+        if o.get("desc"):
+            item["desc"] = str(o["desc"])
+        out.append(item)
+    return out
+
+
 def validate(data) -> dict:
     if not isinstance(data, dict):
         die("round must be a JSON object")
@@ -77,6 +108,8 @@ def validate(data) -> dict:
         for key in ("body", "recommended"):
             if q.get(key):
                 item[key] = str(q[key])
+        if q.get("options") is not None:
+            item["options"] = options_of(qid, q["options"])
         out.append(item)
     round_ = {
         # A fresh id per post: the panel treats each id as a new round.

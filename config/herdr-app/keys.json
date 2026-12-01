@@ -108,6 +108,7 @@
     "cmd-k": "pane-move.up"
   },
   "mod:questions": {
-    "cmd-enter": "questions.push"
+    "cmd-enter": "questions.push",
+    "cmd-shift-c": "questions.copy"
   }
 }

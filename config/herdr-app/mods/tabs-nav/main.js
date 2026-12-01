@@ -1,6 +1,6 @@
 // Clone of the shipped tabs mod, plus a Questions button beside Files/Changes:
 // it toggles the question panel (mods/questions-toggle) in the active tab, is
-// lit while one is open, and shows a dot while an agent in the tab has a round.
+// lit while one is open, and counts the unsent questions of the tab's agents' rounds.
 // And a Backlog button: shows the Backlog tab (mods/backlog-open), lit while shown.
 // Re-synced with shipped tabs: label() (live agent title), wheel swipe, safe localStorage.
 
@@ -97,13 +97,26 @@ export default class Tabs extends View {
     const inTab = panes().filter(p => p.tab === tab);
     const on = inTab.some(p => p.mod === "questions");
     const live = new Set(inTab.map(p => p.terminal).filter(Boolean));
-    const pending = terminals().some(x => live.has(x.address) && x.labels?.["questions.round"]);
+    // Questions not yet sent in the tab's live rounds (what was sent is in mods/questions' store).
+    const store = shared("questions") ?? {};
+    let pending = 0;
+    for (const x of terminals()) {
+      if (!live.has(x.address) || !x.labels?.["questions.round"]) continue;
+      let r = null;
+      try { r = JSON.parse(x.labels["questions.round"]); } catch {}
+      if (!Array.isArray(r?.questions)) continue;
+      const saved = store[x.address]?.rounds?.find(s => s.id === r.id);
+      pending += r.questions.filter(q => !saved?.answers?.[q.id]?.sent).length;
+    }
     return h_flex().id("panel-questions").h(26).px(8).gap(5).flex_none().items_center().rounded(6)
       .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
       .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
       .on_click(() => run("mod.open", { name: "questions-toggle" }))
       .child(svg("mods/tabs-nav/questions.svg").size(14)).child("Questions")
-      .when(pending && !on, el => el.child(div().size(6).rounded(3).bg(t.accent)));
+      .when(pending > 0 && !on, el => el.child(
+        div().id("panel-questions-count").tooltip(`${pending} question${pending === 1 ? "" : "s"} waiting`)
+          .flex_none().min_w(16).h(16).px(4).flex().items_center().justify_center().rounded(8)
+          .bg(t.accent).text_color(t.accent_foreground).text_size(10).font_semibold().child(String(pending))));
   }
 
   // Jumps to the Backlog tab (mods/backlog-open makes it when missing); lit while it's shown.

@@ -13,9 +13,9 @@
 // sent live in shared("questions") by terminal address, so closing and
 // reopening the panel loses nothing.
 
-import { View, div } from "gpui-kit";
-import { v_flex, h_flex, TextView, Textarea, TextareaState } from "gpui-base";
-import { terminals, panes, spaces, focused, theme, shared, setShared, hc, notify, nextCommand, run, openOverlay, closeOverlay } from "herdr";
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex, TextView, Textarea, TextareaState, ScrollHandle } from "gpui-base";
+import { terminals, panes, spaces, focused, theme, shared, setShared, hc, exec, notify, nextCommand, run, openOverlay, closeOverlay } from "herdr";
 
 const LABEL = "questions.round";
 const DISCUSS_LABEL = "questions.discuss"; // on a Discuss fork: {target, round, qid}
@@ -25,12 +25,23 @@ const DISCUSS_LABEL = "questions.discuss"; // on a Discuss fork: {target, round,
 const WINDOWS = "questions.windows";
 const WRAP_UP = "Wrap up: post the discussion summary for the main session now (herdr-ask --discussion), as your instructions say.";
 const STORE = "questions";
+// How long Push waits for hc send (it waits while the agent's input box holds a draft).
+const PUSH_TIMEOUT_MS = 10000;
+// How long a newly arrived round stays highlighted.
+const FRESH_MS = 5000;
+// Earlier rounds older than this don't nag about unsent answers.
+const UNSENT_WINDOW_MS = 24 * 3600 * 1000;
 const KEEP_ROUNDS = 12;
 const NOTES = "#notes"; // input key for the round's free-form notes, beside the question ids
 
+// What an Explain asks about one answer (an option or the recommendation).
+const explainAsk = (focus) =>
+  `Explain the answer "${focus}" in detail: what picking it would mean here concretely, how it would play out, what it costs or risks, what it rules out, and how it compares with the alternatives.`;
 // What a Discuss fork is told (it already has the main session's context).
-const forkSystemPrompt = (q) =>
+// `focus`: the answer an Explain opened it for, if any.
+const forkSystemPrompt = (q, focus) =>
   `You are a side fork of the main Claude session, opened from the user's herdr question panel so they can dig into one question (${q.id}${q.title ? `: ${q.title}` : ""}) before answering it. ` +
+  (focus ? `They opened it to understand one specific answer in depth: "${focus}". Center the discussion on that answer, bringing in the alternatives only to compare. ` : "") +
   `The main session is waiting and won't see this conversation; only your summary goes back. ` +
   `This is a DISCUSSION-ONLY session: explain, compare options, answer follow-ups, and read files or run read-only commands if it helps. ` +
   `Make no changes of any kind: don't edit or create files, don't commit, don't run commands that modify anything, and don't post question rounds (no herdr-ask except --discussion below). ` +
@@ -39,9 +50,11 @@ const forkSystemPrompt = (q) =>
   `herdr-ask --discussion ${q.id} <<'EOF'\n<summary>\nEOF\n` +
   `If that says "command not found", run ~/.dotfiles/commands/herdr-ask the same way; don't give up or ask me to paste it. Then stop: this session ends once the summary is posted.`;
 // The fork's first message, sent at launch.
-const forkFirstPrompt = (q) =>
+const forkFirstPrompt = (q, focus) =>
   `[Side discussion from the question panel: ${q.id}${q.title ? ` (${q.title})` : ""}. This is a discussion-only fork: don't change anything.] ` +
-  `I want to understand this question before answering it. Briefly lay out what it hinges on and the trade-offs, then wait for my questions.`;
+  (focus
+    ? `I want to understand one answer before picking it. ${explainAsk(focus)} Then wait for my questions.`
+    : `I want to understand this question before answering it. Briefly lay out what it hinges on and the trade-offs, then wait for my questions.`);
 // Hard stop on file edits; the system prompt covers the rest.
 const FORK_DENIED_TOOLS = ["Edit", "Write", "NotebookEdit"];
 const machineOf = (address) => (address.includes("/") ? address.slice(0, address.indexOf("/")) : null);
@@ -74,12 +87,29 @@ function setWin(address, value) {
   else delete all[address];
   setShared(WINDOWS, all);
 }
-const answered = (a) => Boolean(a && (a.accept || (a.text ?? "").trim()));
+// An answer is {text?, accept?, choice?, sent?, inbox?}: `choice` is a picked
+// option's label, `accept` takes a `recommended` that isn't one of the options.
+const answered = (a) => Boolean(a && (a.accept || a.choice || (a.text ?? "").trim()));
 const answerText = (a) => {
   const text = (a.text ?? "").trim();
-  if (a.accept && text) return `yes. ${text}`;
-  return a.accept ? "yes" : text;
+  const head = a.choice ?? (a.accept ? "yes" : "");
+  if (!head || !text) return head || text;
+  return /[.!?]$/.test(head) ? `${head} ${text}` : `${head}. ${text}`;
 };
+// The option `recommended` names, if it names one: Accept then picks it.
+const recOption = (q) => {
+  const rec = (q.recommended ?? "").trim().toLowerCase();
+  return rec ? q.options?.find((o) => o.label.toLowerCase() === rec)?.label ?? null : null;
+};
+const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+// "just now", "5m ago", "3h ago", else the date.
+function ago(ms) {
+  const s = (Date.now() - ms) / 1000;
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
 
 export default class Questions extends View {
   init(props, cx) {
@@ -91,8 +121,21 @@ export default class Questions extends View {
     this.inputRound = null;
     this.dirty = false;
     this.pushing = false;
+    this.handoff = null; // a composed message on the clipboard, waiting for Mark as sent (see copy())
     this.syncing = false;
     this.open = new Set(); // expanded earlier rounds
+    this.expanded = new Set(); // `${round}-${qid}` of sent/earlier questions shown in full
+    this.launching = null; // `${round}:${qid}` of the Discuss fork being started
+    this.hoverOption = null; // `${round}-${qid}-${i}`: the option row under the pointer (shows its Explain)
+    this.scroll = ScrollHandle.new();
+    this.synced = false; // a sync ran: rounds seen after it are news
+    this.fresh = null; // {id, until}: a round that just arrived, highlighted until then
+    cx.timer.every(500, (cx) => {
+      if (this.fresh && Date.now() > this.fresh.until) {
+        this.fresh = null;
+        cx.notify();
+      }
+    });
     this.summarizing = new Set(); // fork addresses asked to wrap up
     this.collected = new Set(); // fork addresses whose summary was taken
     cx.timer.every(2000, () => this.flush());
@@ -105,6 +148,7 @@ export default class Questions extends View {
         const c = await nextCommand();
         if (c === "focus") this.handle.focus();
         else if (c === "push") this.push(cx);
+        else if (c === "copy") this.copy(cx);
         cx.notify();
       }
     });
@@ -183,7 +227,13 @@ export default class Questions extends View {
       this.flush();
       rounds = [...this.history(), { id: live.id, topic: live.topic ?? "", at: Date.now(), questions: live.questions, session: live.session ?? null, cwd: live.cwd ?? null, configDir: live.configDir ?? null, answers: {} }];
       this.saveHistory(rounds);
+      // A new round: highlight it and bring it into view; say so too, unless
+      // it's simply what the panel found on opening.
+      this.fresh = { id: live.id, until: Date.now() + FRESH_MS };
+      this.scroll.scroll_to_item(0);
+      if (this.synced) notify({ title: "Questions", body: `New round${live.topic ? `: ${live.topic}` : ""} (${live.questions.length} question${live.questions.length === 1 ? "" : "s"})`, level: "info", timeout: 3000 });
     }
+    this.synced = true;
     const current = this.currentRound();
     if (current && this.inputRound !== current.id) this.makeInputs(current);
     if (current) this.takeInbox(current);
@@ -218,18 +268,28 @@ export default class Questions extends View {
     this.inputRound = round.id;
     const add = (key, placeholder, value) => {
       const s = TextareaState.new({ placeholder, value });
-      s.set_auto_grow(2, 10);
+      // One line at rest (text still grows it); room to write while focused.
+      s.set_auto_grow(1, 10);
       s.on("change", (_e, cx) => {
         this.dirty = true;
         cx.notify();
       });
-      s.on("blur", () => this.flush());
+      s.on("focus", (_e, cx) => {
+        s.set_auto_grow(3, 10);
+        cx.notify();
+      });
+      s.on("blur", (_e, cx) => {
+        s.set_auto_grow(1, 10);
+        this.flush();
+        cx.notify();
+      });
       this.inputs.set(`${round.id}:${key}`, s);
     };
     for (const q of round.questions) {
       const a = round.answers?.[q.id];
       if (a?.sent) continue;
-      add(q.id, q.recommended ? "Your answer, or leave empty and Accept" : "Your answer", a?.text ?? "");
+      const placeholder = q.options ? "A note, or your own answer" : q.recommended ? "Your answer, or leave empty and Accept" : "Your answer";
+      add(q.id, placeholder, a?.text ?? "");
     }
     add(NOTES, "Anything else to tell the agent (sent with the answers)", round.notes ?? "");
   }
@@ -256,76 +316,163 @@ export default class Questions extends View {
     return a;
   }
 
-  toggleAccept(round, qid) {
+  // Applies fn to the stored answers of the round's questions in `qids`.
+  patchAnswers(round, qids, fn) {
     this.flush();
     const rounds = this.history().map((r) => {
       if (r.id !== round.id) return r;
-      const a = { ...(r.answers?.[qid] ?? {}) };
-      a.accept = !a.accept;
-      return { ...r, answers: { ...(r.answers ?? {}), [qid]: a } };
+      const answers = { ...(r.answers ?? {}) };
+      for (const qid of qids) answers[qid] = fn({ ...(answers[qid] ?? {}) }, r.questions.find((q) => q.id === qid));
+      return { ...r, answers };
     });
     this.saveHistory(rounds);
   }
 
-  push(cx) {
-    const round = this.currentRound();
-    if (!round || this.pushing) return;
+  toggleAccept(round, qid) {
+    this.patchAnswers(round, [qid], ({ choice, ...a }) => ({ ...a, accept: !a.accept }));
+  }
+
+  // Picks an option, or un-picks it when it's already the choice.
+  choose(round, qid, label) {
+    this.patchAnswers(round, [qid], ({ accept, choice, ...a }) => (choice === label ? a : { ...a, choice: label }));
+  }
+
+  // Open questions with a recommendation and no answer yet.
+  acceptable(round) {
+    return round.questions.filter((q) => {
+      const a = this.draft(round, q.id);
+      return q.recommended && !a.sent && !answered(a);
+    });
+  }
+
+  acceptAll(round) {
+    const qs = this.acceptable(round);
+    if (!qs.length) return;
+    this.patchAnswers(
+      round,
+      qs.map((q) => q.id),
+      (a, q) => (recOption(q) ? { ...a, choice: recOption(q) } : { ...a, accept: true }),
+    );
+  }
+
+  // The message Push (or Copy) hands the agent: every answered, unsent
+  // question, plus the notes. Keeps a snapshot of what it holds, so it can be
+  // marked sent later (after a paste) exactly as it went. null: nothing new.
+  compose(round) {
     const ready = round.questions.filter((q) => {
       const a = this.draft(round, q.id);
       return !a.sent && answered(a);
     });
     const notes = this.notesText(round);
-    if (ready.length === 0 && !notes) {
-      notify({ title: "Questions", body: "Nothing new to push", level: "warning", timeout: 2500 });
-      return;
-    }
+    if (ready.length === 0 && !notes) return null;
     const open = round.questions.filter((q) => {
       const a = this.draft(round, q.id);
       return !a.sent && !answered(a);
     });
-    const lines = [`Answers from the question panel${round.topic ? ` (${round.topic})` : ""}:`, ""];
+    // A round the agent has since closed (cleared or replaced) says so.
+    const late = round.id !== this.currentRound()?.id;
+    const lines = [`Answers from the question panel${round.topic ? ` (${round.topic})` : ""}${late ? ", left unsent when that round closed" : ""}:`, ""];
+    const answers = {};
     for (const q of ready) {
-      const body = answerText(this.draft(round, q.id)).replace(/\n/g, "\n   ");
-      lines.push(`${q.id}${q.title ? ` (${q.title})` : ""}: ${body}`);
+      const { inbox, ...a } = this.draft(round, q.id);
+      answers[q.id] = a;
+      lines.push(`${q.id}${q.title ? ` (${q.title})` : ""}: ${answerText(a).replace(/\n/g, "\n   ")}`);
     }
     if (notes) lines.push(...(ready.length ? [""] : []), "Notes:", notes);
     if (open.length) lines.push("", `Still open: ${open.map((q) => q.id).join(", ")}`);
+    return { round: round.id, answers, notes, text: lines.join("\n") };
+  }
 
+  describe(msg) {
+    const n = Object.keys(msg.answers).length;
+    return [n ? `${n} answer${n === 1 ? "" : "s"}` : "", msg.notes ? "notes" : ""].filter(Boolean).join(" + ");
+  }
+
+  // Records a composed message as delivered: its answers become read-only and
+  // its notes move to the sent list.
+  markSent(msg) {
+    this.flush();
+    const rounds = this.history().map((r) => {
+      if (r.id !== msg.round) return r;
+      const answers = { ...(r.answers ?? {}) };
+      for (const [qid, a] of Object.entries(msg.answers)) {
+        if (answers[qid]?.sent) continue;
+        answers[qid] = { ...a, sent: true };
+        this.inputs.get(`${r.id}:${qid}`)?.release();
+        this.inputs.delete(`${r.id}:${qid}`);
+      }
+      if (!msg.notes) return { ...r, answers };
+      // Clear the notes box unless it was edited since the message was made.
+      const box = this.inputs.get(`${r.id}:${NOTES}`);
+      const keep = box && box.value().trim() !== msg.notes ? box.value() : "";
+      box?.set_value(keep);
+      return { ...r, answers, notes: keep, sentNotes: [...(r.sentNotes ?? []), msg.notes] };
+    });
+    this.saveHistory(rounds);
+    if (this.handoff?.round === msg.round) this.handoff = null;
+  }
+
+  push(cx) {
+    const round = this.currentRound();
+    if (!round || this.pushing) return;
+    const msg = this.compose(round);
+    if (!msg) {
+      notify({ title: "Questions", body: "Nothing new to push", level: "warning", timeout: 2500 });
+      return;
+    }
+    this.deliver(cx, msg);
+  }
+
+  // Sends a composed message (of any round) and marks it sent; if it doesn't
+  // go through in time, it lands on the clipboard with the handoff banner.
+  deliver(cx, msg) {
+    if (this.pushing || !this.target) return;
     const address = this.target.address;
     this.pushing = true;
+    this.handoff = null;
     this.flush();
     cx.spawn(async (cx) => {
+      const started = Date.now();
       let error = null;
       try {
-        const r = await hc(["send", address, lines.join("\n")]);
+        // hc send waits as long as the agent's input box holds an unsent
+        // draft; the timeout ends that wait (and the hc process) instead of
+        // leaving Push stuck and the answers landing whenever the draft goes.
+        const r = await exec("hc", ["send", address, msg.text], { timeout: PUSH_TIMEOUT_MS });
         if (r.code !== 0) error = (r.stderr || r.stdout || `hc send exited ${r.code}`).trim();
       } catch (e) {
-        error = String(e);
+        error = String(e?.message ?? e);
       }
       this.pushing = false;
-      if (error) {
+      const stuck = error && (Date.now() - started >= PUSH_TIMEOUT_MS - 500 || /timed? ?out/i.test(error));
+      if (stuck) {
+        cx.write_to_clipboard(msg.text);
+        this.handoff = { ...msg, why: "stuck" };
+        notify({ title: "Push didn't go through", body: "The agent's input box has an unsent draft. The answers are on the clipboard.", level: "warning", timeout: 6000 });
+      } else if (error) {
         notify({ title: "Push failed", body: error, level: "error", timeout: 6000 });
       } else {
-        const sent = new Set(ready.map((q) => q.id));
-        const rounds = this.history().map((r) => {
-          if (r.id !== round.id) return r;
-          const answers = { ...(r.answers ?? {}) };
-          for (const q of r.questions) {
-            if (!sent.has(q.id)) continue;
-            answers[q.id] = { ...this.draft(r, q.id), sent: true };
-            this.inputs.get(`${r.id}:${q.id}`)?.release();
-            this.inputs.delete(`${r.id}:${q.id}`);
-          }
-          if (!notes) return { ...r, answers };
-          this.inputs.get(`${r.id}:${NOTES}`)?.set_value("");
-          return { ...r, answers, notes: "", sentNotes: [...(r.sentNotes ?? []), notes] };
-        });
-        this.saveHistory(rounds);
-        const what = [ready.length ? `${ready.length} answer${ready.length === 1 ? "" : "s"}` : "", notes ? "notes" : ""].filter(Boolean).join(" + ");
-        notify({ title: "Questions", body: `Pushed ${what}`, level: "success", timeout: 2000 });
+        this.markSent(msg);
+        notify({ title: "Questions", body: `Pushed ${this.describe(msg)}`, level: "success", timeout: 2000 });
       }
       cx.notify();
     });
+  }
+
+  // Puts the message on the clipboard to paste by hand; Mark as sent (in the
+  // banner) records it once it's pasted.
+  copy(cx) {
+    const round = this.currentRound();
+    if (!round) return;
+    const msg = this.compose(round);
+    if (!msg) {
+      notify({ title: "Questions", body: "Nothing new to copy", level: "warning", timeout: 2500 });
+      return;
+    }
+    this.flush();
+    cx.write_to_clipboard(msg.text);
+    this.handoff = { ...msg, why: "copied" };
+    notify({ title: "Questions", body: `Copied ${this.describe(msg)}: paste it into the agent, then Mark as sent`, level: "success", timeout: 3000 });
   }
 
   // The live Discuss fork for this question, if one is running.
@@ -359,7 +506,7 @@ export default class Questions extends View {
       layout: {
         type: "column",
         children: [
-          { type: "block", size: { px: 30 }, content: { mod: "discuss-bar", props: { terminal: address, tab, qid: d?.qid ?? "", title: q?.title ?? "" } } },
+          { type: "block", size: { px: 30 }, content: { mod: "discuss-bar", props: { terminal: address, tab, qid: d?.qid ?? "", title: [q?.title, d?.focus && `explain: ${d.focus}`].filter(Boolean).join(" · ") } } },
           { type: "block", content: { terminal: address } },
         ],
       },
@@ -402,6 +549,25 @@ export default class Questions extends View {
       notify({ title: "Discuss", body: `Started ${p.address}, but it never showed up here; use Show on the card to retry.`, level: "warning", timeout: 6000 });
       cx.notify();
     }
+  }
+
+  // Sends a running fork a follow-up. Timed like Push: hc send waits while the
+  // fork's input box holds a draft.
+  askFork(cx, address, text) {
+    this.sendOrCopy(cx, address, text, null);
+  }
+
+  // Sends text to a terminal, timed like Push; if it doesn't go through, it
+  // lands on the clipboard instead. `done`: a success note, if wanted.
+  sendOrCopy(cx, address, text, done) {
+    cx.spawn(async (cx) => {
+      const r = await exec("hc", ["send", address, text], { timeout: PUSH_TIMEOUT_MS }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (r.code !== 0) {
+        cx.write_to_clipboard(text);
+        notify({ title: "Didn't go through", body: "Is there a draft in its input box? The message is on the clipboard to paste.", level: "warning", timeout: 6000 });
+      } else if (done) notify({ title: "Questions", body: done, level: "success", timeout: 2000 });
+      cx.notify();
+    });
   }
 
   // Done: ask the fork to post its summary; collectDiscussions() takes it from there.
@@ -465,9 +631,15 @@ export default class Questions extends View {
 
   // Forks the agent's Claude session on its machine, in its folder, and shows
   // the fork in a floating window over this tab. The main session is untouched.
-  discuss(cx, round, q) {
+  // `focus`: an answer to explain (Explain on an option or the recommendation);
+  // a question's discussion already running is asked about it instead.
+  discuss(cx, round, q, focus = null) {
     const running = this.forkFor(round, q.id);
-    if (running) return this.showFork(running.address);
+    if (running) {
+      this.showFork(running.address);
+      if (focus) this.askFork(cx, running.address, explainAsk(focus));
+      return;
+    }
     // The agent's label is the source of truth; the stored copy may predate these fields.
     const live = roundOf(termByAddress(this.target.address));
     if (live?.id === round.id) round = { ...round, session: live.session ?? round.session, cwd: live.cwd ?? round.cwd, configDir: live.configDir ?? round.configDir };
@@ -476,16 +648,16 @@ export default class Questions extends View {
       return;
     }
     if (this.launching) return;
-    this.launching = true;
+    this.launching = `${round.id}:${q.id}`;
     const on = machineOf(this.target.address);
-    const tag = JSON.stringify({ target: this.target.address, round: round.id, qid: q.id });
+    const tag = JSON.stringify({ target: this.target.address, round: round.id, qid: q.id, ...(focus ? { focus: focus.slice(0, 200) } : {}) });
     // --rm: once killed it's gone, and its pane with it.
     const args = ["run", "--bg", "--json", "--no-parent", "--rm", ...(on ? ["--on", on] : []), ...(round.cwd ? ["--cwd", round.cwd] : []), "--label", `${DISCUSS_LABEL}=${tag}`, "--"];
     // The prompt goes first: --disallowedTools/--allowedTools take every value after them.
     // The fork runs on the agent's account: its CLAUDE_CONFIG_DIR, when the round has one.
     // hc runs it without a login shell, so ~/.dotfiles/commands (herdr-ask) isn't on PATH: add it.
     const withPath = ["sh", "-c", 'PATH="$HOME/.dotfiles/commands:$PATH" exec "$@"', "sh"];
-    const argv = [...withPath, ...(round.configDir ? ["env", `CLAUDE_CONFIG_DIR=${round.configDir}`] : []), "claude", forkFirstPrompt(q), "--resume", round.session, "--fork-session", "--append-system-prompt", forkSystemPrompt(q), "--disallowedTools", ...FORK_DENIED_TOOLS, "--allowedTools", "Bash(herdr-ask --discussion:*)", "Bash(~/.dotfiles/commands/herdr-ask --discussion:*)"];
+    const argv = [...withPath, ...(round.configDir ? ["env", `CLAUDE_CONFIG_DIR=${round.configDir}`] : []), "claude", forkFirstPrompt(q, focus), "--resume", round.session, "--fork-session", "--append-system-prompt", forkSystemPrompt(q, focus), "--disallowedTools", ...FORK_DENIED_TOOLS, "--allowedTools", "Bash(herdr-ask --discussion:*)", "Bash(~/.dotfiles/commands/herdr-ask --discussion:*)"];
     cx.spawn(async (cx) => {
       try {
         const r = await hc([...args, ...argv]);
@@ -498,7 +670,7 @@ export default class Questions extends View {
       } catch (e) {
         notify({ title: "Discuss failed", body: String(e?.message ?? e).trim(), level: "error", timeout: 8000 });
       }
-      this.launching = false;
+      this.launching = null;
       cx.notify();
     });
   }
@@ -534,8 +706,10 @@ export default class Questions extends View {
       .text_color(t.foreground)
       .text_size(13);
 
-    // Header: who the panel answers.
-    const who = pane?.program?.name || term?.foreground?.name || "agent";
+    // Header: who the panel answers: its status, program and tab.
+    const who = pane?.name || pane?.program?.name || term?.program?.name || term?.foreground?.name || "agent";
+    const st = pane?.status ?? term?.status ?? null;
+    const tabName = pane ? spaces().flatMap((s) => s.tabs).find((x) => x.id === pane.tab)?.name : null;
     root.child(
       h_flex()
         .flex_none()
@@ -545,46 +719,194 @@ export default class Questions extends View {
         .py(10)
         .border_b(1)
         .border_color(t.border)
-        .child(div().text_size(14).font_semibold().child("Questions"))
-        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(this.target ? `${who} · ${this.target.address}` : "no agent"))
-        .child(this.smallButton(t, "q-retarget", "Retarget", () => this.retarget())),
+        .child(div().flex_none().text_size(14).font_semibold().child("Questions"))
+        .child(
+          h_flex()
+            .id("q-who")
+            .when(Boolean(this.target), (el) => el.tooltip(`Answers go to ${this.target.address}`))
+            .flex_1()
+            .min_w(0)
+            .gap(6)
+            .items_center()
+            .text_size(11.5)
+            .when(Boolean(term), (el) => el.child(div().flex_none().text_color(t[st] ?? t.dim).child(st === "working" ? "◐" : "●")))
+            .child(div().flex_none().text_color(t.muted).child(term ? who : "no agent"))
+            .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child([tabName && `tab ${tabName}`, st].filter(Boolean).join(" · "))),
+        )
+        .child(this.smallButton(t, "q-retarget", "Switch agent", () => this.retarget(), "Answer the agent focused in this tab instead")),
     );
 
     if (!this.target || !term) {
-      return root.child(this.empty(t, this.target ? "That agent is gone. Focus an agent in this tab, then Retarget." : "No terminal in this tab yet. Focus an agent, then Retarget."));
+      return root.child(this.empty(t, this.target ? "That agent is gone. Focus an agent in this tab, then Switch agent." : "No terminal in this tab yet. Focus an agent, then Switch agent."));
     }
 
-    const body = v_flex().id("q-scroll").flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(12);
+    const body = v_flex().id("q-scroll").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).p(12).gap(12);
+    // Answers left unsent in rounds the agent has closed, first, so they aren't lost.
+    const handoffElsewhere = this.handoff && this.handoff.round !== current?.id && earlier.some((r) => r.id === this.handoff.round);
+    if (handoffElsewhere) body.child(this.handoffBanner(t, this.handoff, false));
+    for (const r of earlier) {
+      if (this.handoff?.round === r.id) continue;
+      const b = this.unsentBanner(t, r);
+      if (b) body.child(b);
+    }
     if (current) {
-      body.child(this.roundHeader(t, current, true));
-      body.children(current.questions.map((q) => this.card(t, current, q)));
+      body.child(this.currentHeader(t, current));
+      // Sent questions fold to one line; a click shows them in full.
+      body.children(current.questions.map((q) => (current.answers?.[q.id]?.sent ? this.foldable(t, current, q) : this.card(t, current, q))));
       body.child(this.notesCard(t, current));
     } else body.child(this.empty(t, "No open round. The agent posts one with herdr-ask."));
 
     if (earlier.length) {
       body.child(div().pt(8).text_size(11).font_semibold().text_color(t.dim).child("EARLIER ROUNDS"));
       for (const r of earlier) {
-        body.child(this.roundHeader(t, r, false));
+        body.child(this.roundHeader(t, r));
         if (!this.open.has(r.id)) continue;
-        body.children(r.questions.map((q) => this.card(t, r, q, true)));
+        body.child(this.roundActions(t, r));
+        body.children(r.questions.map((q) => this.foldable(t, r, q)));
         if (r.sentNotes?.length) body.child(this.notesCard(t, r, true));
       }
     }
     root.child(body);
 
+    if (current && this.handoff?.round === current.id) root.child(this.handoffBanner(t, this.handoff));
     if (current) root.child(this.footer(t, current));
     return root;
+  }
+
+  // A message on the clipboard instead of sent: says why, and records it as
+  // sent once it's been pasted.
+  handoffBanner(t, msg, inFooter = true) {
+    const r = this.history().find((x) => x.id === msg.round);
+    const from = inFooter ? "" : `From "${r?.topic || "an earlier round"}": `;
+    const text =
+      msg.why === "stuck"
+        ? `${from}Push didn't go through: the agent's input box has an unsent draft. ${this.describe(msg)} copied to the clipboard; paste it in, or clear the draft and Push again.`
+        : `${from}${this.describe(msg)} copied to the clipboard; paste it into the agent.`;
+    return v_flex()
+      .flex_none()
+      .gap(6)
+      .when(inFooter, (el) => el.mx(12).mb(8))
+      .p(10)
+      .rounded(8)
+      .border_1()
+      .border_color(msg.why === "stuck" ? t.warning ?? t.accent : t.border)
+      .bg(t.raised)
+      .child(div().text_size(12).child(text))
+      .child(
+        h_flex()
+          .gap(4)
+          .justify_end()
+          .child(this.smallButton(t, "q-handoff-dismiss", "Dismiss", () => (this.handoff = null), "Forget it; the answers stay unsent"))
+          .child(
+            this.smallButton(t, "q-handoff-copy", "Copy again", (cx) => cx.write_to_clipboard(msg.text), "Put the same message on the clipboard again"),
+          )
+          .child(this.smallButton(t, "q-handoff-sent", "Mark as sent", () => this.markSent(msg), "You pasted it: record these answers as sent")),
+      );
+  }
+
+  // A round the agent closed (cleared, or replaced with a new one) while it
+  // still had answers or notes that were never sent: offer to send or copy them.
+  unsentBanner(t, r) {
+    if (r.unsentAck || Date.now() - r.at > UNSENT_WINDOW_MS) return null;
+    const msg = this.compose(r);
+    if (!msg) return null;
+    return v_flex()
+      .flex_none()
+      .gap(6)
+      .p(10)
+      .rounded(8)
+      .border_1()
+      .border_color(t.warning ?? t.accent)
+      .bg(t.raised)
+      .child(div().text_size(12).child(`"${r.topic || "Earlier round"}" closed with ${this.describe(msg)} unsent.`))
+      .child(
+        h_flex()
+          .gap(4)
+          .justify_end()
+          .child(this.smallButton(t, `q-unsent-dismiss-${r.id}`, "Dismiss", () => this.ackUnsent(r), "Forget them; they stay in the round's history"))
+          .child(
+            this.smallButton(t, `q-unsent-copy-${r.id}`, "Copy", (cx) => {
+              cx.write_to_clipboard(msg.text);
+              this.handoff = { ...msg, why: "copied" };
+            }, "Copy them to paste into the agent yourself"),
+          )
+          .child(this.smallButton(t, `q-unsent-push-${r.id}`, this.pushing ? "Pushing…" : "Push to agent", (cx) => this.deliver(cx, msg), "Send them to the agent now")),
+      );
+  }
+
+  ackUnsent(r) {
+    this.flush();
+    this.saveHistory(this.history().map((x) => (x.id === r.id ? { ...x, unsentAck: true } : x)));
   }
 
   empty(t, text) {
     return div().p(16).text_size(12.5).text_color(t.muted).child(text);
   }
 
-  roundHeader(t, r, isCurrent) {
+  // The open round: its topic, counts, and a bar with a segment per question
+  // (solid: sent, faint: answered, empty: open).
+  currentHeader(t, r) {
+    const states = r.questions.map((q) => {
+      const a = this.draft(r, q.id);
+      return a.sent ? "sent" : answered(a) ? "ready" : "open";
+    });
+    const sent = states.filter((s) => s === "sent").length;
+    const done = sent + states.filter((s) => s === "ready").length;
+    // Just arrived: outlined, with a NEW tag, for FRESH_MS. The border is always
+    // there (in the background color) so nothing moves when it goes.
+    const fresh = this.fresh?.id === r.id;
+    return v_flex()
+      .gap(6)
+      .p(8)
+      .rounded(8)
+      .border_1()
+      .border_color(fresh ? t.accent : t.surface)
+      .bg(fresh ? t.raised : t.surface)
+      .child(
+        h_flex()
+          .items_center()
+          .gap(8)
+          .when(fresh, (el) => el.child(div().flex_none().px(6).rounded(9).bg(t.accent).text_color(t.accent_foreground).text_size(10).font_semibold().child("NEW")))
+          .child(div().flex_1().min_w(0).text_size(15).font_semibold().child(r.topic || "Questions"))
+          .child(div().flex_none().text_size(11.5).text_color(t.dim).child(`${done}/${states.length} answered${sent ? ` · ${sent} sent` : ""}`)),
+      )
+      .child(
+        h_flex()
+          .gap(3)
+          .h(4)
+          .children(states.map((s) => div().flex_1().h(4).rounded(2).bg(s === "open" ? t.border : t.accent).when(s === "ready", (el) => el.opacity(0.45)))),
+      );
+  }
+
+  // An earlier round's Copy / Re-push: everything answered in it, sent again.
+  roundActions(t, r) {
+    const msg = this.recap(r);
+    if (!msg) return div().px(8).text_size(11.5).text_color(t.dim).child("Nothing was answered in this round.");
+    return h_flex()
+      .gap(4)
+      .px(4)
+      .child(this.smallButton(t, `q-recap-copy-${r.id}`, "Copy answers", (cx) => {
+        cx.write_to_clipboard(msg);
+        notify({ title: "Questions", body: "Copied this round's answers", level: "success", timeout: 2000 });
+      }, "Copy this round's answers to paste somewhere"))
+      .child(this.smallButton(t, `q-recap-push-${r.id}`, "Re-push", (cx) => this.sendOrCopy(cx, this.target.address, msg, "Re-pushed the round's answers"), "Send this round's answers to the agent again"));
+  }
+
+  // An earlier round's answers as one message, like Push's.
+  recap(r) {
+    const qs = r.questions.filter((q) => answered(r.answers?.[q.id]));
+    const notes = (r.sentNotes ?? []).join("\n\n");
+    if (!qs.length && !notes) return null;
+    const lines = [`Answers from the question panel${r.topic ? ` (${r.topic})` : ""}, again from an earlier round:`, ""];
+    for (const q of qs) lines.push(`${q.id}${q.title ? ` (${q.title})` : ""}: ${answerText(r.answers[q.id]).replace(/\n/g, "\n   ")}`);
+    if (notes) lines.push(...(qs.length ? [""] : []), "Notes:", notes);
+    return lines.join("\n");
+  }
+
+  roundHeader(t, r) {
     const total = r.questions.length;
     const sent = r.questions.filter((q) => r.answers?.[q.id]?.sent).length;
     const label = `${r.topic || "Round"} · ${sent}/${total} sent`;
-    if (isCurrent) return div().text_size(11.5).text_color(t.dim).child(label);
     const open = this.open.has(r.id);
     return h_flex()
       .id(`q-round-${r.id}`)
@@ -604,17 +926,173 @@ export default class Questions extends View {
       })
       .child(open ? "▾" : "▸")
       .child(div().flex_1().min_w(0).truncate().child(label))
-      .child(div().text_size(11).text_color(t.dim).child(new Date(r.at).toLocaleTimeString()));
+      .child(div().id(`q-round-at-${r.id}`).tooltip(new Date(r.at).toLocaleString()).flex_none().text_size(11).text_color(t.dim).child(ago(r.at)));
   }
 
-  card(t, round, q, readonly = false) {
-    const a = this.draft(round, q.id);
+  chip(t, a) {
     const state = a.sent ? "sent" : answered(a) ? "ready" : "open";
-    const chip = { sent: [t.raised, t.dim, "✓ sent"], ready: [t.accent, t.accent_foreground, "ready"], open: [t.raised, t.muted, "open"] }[state];
+    const [bg, fg, label] = { sent: [t.raised, t.dim, "✓ sent"], ready: [t.accent, t.accent_foreground, "ready"], open: [t.raised, t.muted, "open"] }[state];
+    return div().flex_none().px(7).py(1).rounded(9).bg(bg).text_color(fg).text_size(10.5).child(label);
+  }
+
+  idBadge(t, q) {
+    return div().flex_none().px(6).py(1).rounded(5).bg(t.raised).text_size(11.5).font_semibold().child(q.id);
+  }
+
+  // A question that's done with (sent, or in an earlier round): one line with
+  // its answer, or the full card (read-only) once clicked.
+  foldable(t, round, q) {
+    const key = `${round.id}-${q.id}`;
+    const toggle = (cx) => {
+      if (this.expanded.has(key)) this.expanded.delete(key);
+      else this.expanded.add(key);
+      cx.notify();
+    };
+    if (this.expanded.has(key)) return this.card(t, round, q, true, toggle);
+    const a = this.draft(round, q.id);
+    const preview = answered(a) ? answerText(a).split("\n")[0] : "no answer";
+    return h_flex()
+      .id(`q-fold-${key}`)
+      .items_center()
+      .gap(8)
+      .px(10)
+      .py(7)
+      .rounded(8)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.background)
+      .opacity(0.8)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover).opacity(1))
+      .on_click((_e, cx) => toggle(cx))
+      .child(div().flex_none().text_size(11).text_color(t.dim).child("▸"))
+      .child(this.idBadge(t, q))
+      .when(Boolean(q.title), (el) => el.child(div().flex_none().max_w(160).truncate().font_semibold().child(q.title)))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(preview))
+      .child(this.chip(t, a));
+  }
+
+  // One-click choices; the picked one is the answer, the textarea adds a note.
+  optionsList(t, round, q, a, key, canEdit) {
+    const rec = recOption(q);
+    const list = v_flex().gap(4);
+    for (const [i, o] of q.options.entries()) {
+      const picked = a.choice === o.label;
+      const row = h_flex()
+        .id(`q-opt-${key}-${i}`)
+        .items_start()
+        .gap(8)
+        .px(10)
+        .py(6)
+        .rounded(8)
+        .border_1()
+        .border_color(picked ? t.accent : t.border)
+        .bg(picked ? t.raised : t.background)
+        .when(!picked && !canEdit, (el) => el.opacity(0.6))
+        .when(canEdit, (el) =>
+          el
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => {
+              this.choose(round, q.id, o.label);
+              cx.notify();
+            }),
+        )
+        .child(
+          div()
+            .flex_none()
+            .w(18)
+            .h(18)
+            .mt(1)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(5)
+            .bg(picked ? t.accent : t.raised)
+            .text_color(picked ? t.accent_foreground : t.muted)
+            .text_size(10.5)
+            .font_semibold()
+            .child(picked ? "✓" : LETTERS[i] ?? "•"),
+        );
+      const text = v_flex()
+        .flex_1()
+        .min_w(0)
+        .gap(2)
+        .child(
+          h_flex()
+            .gap(6)
+            .items_center()
+            .child(div().min_w(0).text_size(12.5).font_medium().child(o.label))
+            .when(o.label === rec, (el) => el.child(div().flex_none().px(6).rounded(9).border_1().border_color(t.accent).text_color(t.accent).text_size(10).child("recommended"))),
+        );
+      if (o.desc) text.child(div().text_size(12).text_color(t.muted).child(TextView.markdown(`q-opt-desc-${key}-${i}`, o.desc).selectable(true)));
+      row.child(text);
+      // Shown on the hovered (or picked) option; kept in place, just invisible,
+      // on the rest so rows don't shift as the pointer moves.
+      if (canEdit) {
+        const rowKey = `${key}-${i}`;
+        row.on_hover((on, cx) => {
+          if (on) this.hoverOption = rowKey;
+          else if (this.hoverOption === rowKey) this.hoverOption = null;
+          cx.notify();
+        });
+        row.child(this.explainButton(t, `q-opt-explain-${rowKey}`, round, q, o.label, 22).self_center().when(!picked && this.hoverOption !== rowKey, (el) => el.invisible()));
+      }
+      list.child(row);
+    }
+    return list;
+  }
+
+  // Opens (or asks the running) Discuss fork about one answer. Mouse-down stops
+  // here so the option row under it isn't picked too.
+  explainButton(t, id, round, q, focus, height = 26) {
+    return h_flex()
+      .id(id)
+      .tooltip("Explain this answer in a side discussion (a fork of the agent's session)")
+      .flex_none()
+      .h(height)
+      .px(8)
+      .gap(4)
+      .items_center()
+      .rounded(7)
+      .border_1()
+      .border_color(t.input)
+      .bg(t.background)
+      .text_size(11.5)
+      .text_color(t.muted)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        this.discuss(cx, round, q, focus);
+        cx.notify();
+      })
+      .child(svg("mods/questions/explain.svg").size(13))
+      .child("Explain");
+  }
+
+  card(t, round, q, readonly = false, onCollapse = null) {
+    const a = this.draft(round, q.id);
     const input = this.inputs.get(`${round.id}:${q.id}`);
     const key = `${round.id}-${q.id}`;
     const live = !a.sent && !readonly && this.currentRound()?.id === round.id;
     const fork = live ? this.forkFor(round, q.id) : null;
+    const starting = this.launching === `${round.id}:${q.id}`;
+
+    const title = h_flex()
+      .id(`q-title-${key}`)
+      .items_center()
+      .gap(8)
+      .when(Boolean(onCollapse), (el) =>
+        el
+          .cursor_pointer()
+          .on_click((_e, cx) => onCollapse(cx))
+          .child(div().flex_none().text_size(11).text_color(t.dim).child("▾")),
+      )
+      .child(this.idBadge(t, q))
+      .child(div().flex_1().min_w(0).font_semibold().child(q.title ?? ""))
+      .when(live && !fork, (el) => el.child(this.smallButton(t, `q-discuss-${key}`, starting ? "Starting…" : "Discuss", (cx) => this.discuss(cx, round, q), "Talk it through in a fork of the agent's session, in a floating window over this tab")))
+      .child(this.chip(t, a));
 
     const card = v_flex()
       .id(`q-card-${key}`)
@@ -622,30 +1100,17 @@ export default class Questions extends View {
       .p(12)
       .rounded(10)
       .border_1()
-      .border_color(state === "ready" ? t.accent : t.border)
+      .border_color(!a.sent && answered(a) ? t.accent : t.border)
       .bg(t.background)
-      .when(state === "sent", (el) => el.opacity(0.75))
-      .child(
-        h_flex()
-          .items_center()
-          .gap(8)
-          .child(div().flex_none().px(6).py(1).rounded(5).bg(t.raised).text_size(11.5).font_semibold().child(q.id))
-          .child(div().flex_1().min_w(0).font_semibold().child(q.title ?? ""))
-          .when(live && !fork, (el) => el.child(this.smallButton(t, `q-discuss-${key}`, this.launching ? "Starting…" : "Discuss", (cx) => this.discuss(cx, round, q), "Talk it through in a fork of the agent's session, in a floating window over this tab")))
-          .when(Boolean(fork), (el) =>
-            this.summarizing.has(fork.address)
-              ? el.child(div().flex_none().text_size(11).text_color(t.dim).child("summarizing…"))
-              : el
-                  .child(this.smallButton(t, `q-show-${key}`, "Show", () => this.showFork(fork.address), "Show the discussion window"))
-                  .child(this.smallButton(t, `q-done-${key}`, "Done", (cx) => this.wrapUp(cx, fork.address), `Summarize the discussion into ${q.id}'s answer box (edit it there before Push), then end the fork`))
-                  .child(this.smallButton(t, `q-close-${key}`, "Close", (cx) => this.endFork(cx, fork.address), "End the discussion without a summary")),
-          )
-          .child(div().flex_none().px(7).py(1).rounded(9).bg(chip[0]).text_color(chip[1]).text_size(10.5).child(chip[2])),
-      );
+      .when(Boolean(a.sent), (el) => el.opacity(0.75))
+      .child(title);
 
     if (q.body) card.child(div().text_size(12.5).text_color(t.muted).child(TextView.markdown(`q-body-${key}`, q.body).selectable(true)));
 
-    if (q.recommended) {
+    if (q.options?.length) card.child(this.optionsList(t, round, q, a, key, live));
+
+    // A recommendation that's one of the options is tagged on it instead.
+    if (q.recommended && !recOption(q)) {
       const accepted = Boolean(a.accept);
       const canToggle = !a.sent && !readonly && this.currentRound()?.id === round.id;
       const rec = h_flex()
@@ -654,40 +1119,80 @@ export default class Questions extends View {
         .p(8)
         .rounded(8)
         .bg(t.raised)
-        .child(div().flex_none().child("➡️"))
-        .child(div().flex_1().min_w(0).text_size(12.5).child(TextView.markdown(`q-rec-${key}`, q.recommended).selectable(true)));
+        .child(
+          v_flex()
+            .flex_1()
+            .min_w(0)
+            .gap(3)
+            .child(div().text_size(10.5).font_semibold().text_color(accepted ? t.accent : t.dim).child(accepted ? "RECOMMENDED · ACCEPTED" : "RECOMMENDED"))
+            .child(div().text_size(12.5).child(TextView.markdown(`q-rec-${key}`, q.recommended).selectable(true)))
+            .when(accepted && canToggle, (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Anything you type below goes with it as a note (sent as \"yes. …\")."))),
+        );
+      // Explain and Accept: a pair of equal-height buttons at the box's top right.
       if (canToggle)
         rec.child(
           h_flex()
-            .id(`q-accept-${key}`)
             .flex_none()
-            .h(26)
-            .px(10)
+            .gap(6)
             .items_center()
-            .rounded(7)
-            .border_1()
-            .border_color(accepted ? t.solid : t.input)
-            .bg(accepted ? t.solid : t.background)
-            .text_color(accepted ? t.solid_foreground : t.foreground)
-            .text_size(11.5)
-            .font_medium()
-            .cursor_pointer()
-            .hover((s) => s.opacity(0.88))
-            .on_click((_e, cx) => {
-              this.toggleAccept(round, q.id);
-              cx.notify();
-            })
-            .child(accepted ? "✓ Accepted" : "Accept"),
+            .child(this.explainButton(t, `q-rec-explain-${key}`, round, q, q.recommended))
+            .child(this.acceptButton(t, round, q, key, accepted)),
         );
       else if (accepted) rec.child(div().flex_none().text_size(11.5).text_color(t.dim).child("✓ accepted"));
       card.child(rec);
     }
 
-
     if (input && !readonly) {
       card.child(Textarea.new(input).w_full().px(10).py(8).rounded(8).border_1().border_color(t.input).bg(t.surface).text_size(12.5).text_color(t.foreground));
-    } else if (answered(a)) {
-      card.child(div().px(10).py(8).rounded(8).bg(t.surface).text_size(12.5).child(answerText(a)));
+    } else {
+      // The picked option already shows above; only its note is left to show.
+      const shown = a.choice && q.options?.length ? (a.text ?? "").trim() : answered(a) ? answerText(a) : "";
+      if (shown) card.child(div().px(10).py(8).rounded(8).bg(t.surface).text_size(12.5).child(shown));
+    }
+    return this.withForkRow(t, card, q, key, fork);
+  }
+
+  acceptButton(t, round, q, key, accepted) {
+    return h_flex()
+      .id(`q-accept-${key}`)
+      .flex_none()
+      .h(26)
+      .px(10)
+      .items_center()
+      .rounded(7)
+      .border_1()
+      .border_color(accepted ? t.solid : t.input)
+      .bg(accepted ? t.solid : t.background)
+      .text_color(accepted ? t.solid_foreground : t.foreground)
+      .text_size(11.5)
+      .font_medium()
+      .cursor_pointer()
+      .hover((s) => s.opacity(0.88))
+      .on_click((_e, cx) => {
+        this.toggleAccept(round, q.id);
+        cx.notify();
+      })
+      .child(accepted ? "✓ Accepted" : "Accept");
+  }
+
+  // A running Discuss fork: its controls get their own row, below the answer.
+  withForkRow(t, card, q, key, fork) {
+    if (fork) {
+      const row = h_flex()
+        .items_center()
+        .gap(4)
+        .pt(6)
+        .border_t(1)
+        .border_color(t.border)
+        .child(div().flex_none().text_size(11).text_color(t[fork.status] ?? t.dim).child(fork.status === "working" ? "◐" : "●"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child("Discussion open"));
+      if (this.summarizing.has(fork.address)) row.child(div().flex_none().text_size(11).text_color(t.dim).child("summarizing…"));
+      else
+        row
+          .child(this.smallButton(t, `q-show-${key}`, "Show", () => this.showFork(fork.address), "Show the discussion window"))
+          .child(this.smallButton(t, `q-done-${key}`, "Summarize", (cx) => this.wrapUp(cx, fork.address), `Summarize the discussion into ${q.id}'s answer box (edit it there before Push), then end the fork`))
+          .child(this.smallButton(t, `q-close-${key}`, "End", (cx) => this.endFork(cx, fork.address), "End the discussion without a summary"));
+      card.child(row);
     }
     return card;
   }
@@ -718,7 +1223,9 @@ export default class Questions extends View {
     }).length;
     const open = round.questions.filter((q) => !this.draft(round, q.id).sent).length;
     const notes = Boolean(this.notesText(round));
-    const enabled = (ready > 0 || notes) && !this.pushing;
+    const copyable = ready > 0 || notes;
+    const enabled = copyable && !this.pushing;
+    const acceptable = this.acceptable(round).length;
     return h_flex()
       .flex_none()
       .items_center()
@@ -727,27 +1234,80 @@ export default class Questions extends View {
       .py(10)
       .border_t(1)
       .border_color(t.border)
-      .child(div().flex_1().text_size(11.5).text_color(t.dim).child(`${ready} ready · ${open - ready} open${notes ? " · notes" : ""}`))
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(`${ready} ready · ${open - ready} open${notes ? " · notes" : ""}`))
+      .when(acceptable > 0, (el) =>
+        el.child(
+          h_flex()
+            .id("q-accept-all")
+            .tooltip("Accept the recommendation on every open question you haven't answered")
+            .flex_none()
+            .h(32)
+            .px(12)
+            .items_center()
+            .rounded(8)
+            .border_1()
+            .border_color(t.input)
+            .bg(t.background)
+            .text_size(12.5)
+            .font_medium()
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => {
+              this.acceptAll(round);
+              cx.notify();
+            })
+            .child(`Accept ${acceptable} recommended`),
+        ),
+      )
       .child(
+        // Copy sits against Push: the same message, pasted by hand.
         h_flex()
-          .id("q-push")
-          .h(32)
-          .px(14)
+          .flex_none()
+          .gap(4)
           .items_center()
-          .rounded(8)
-          .border_1()
-          .border_color(enabled ? t.solid : t.input)
-          .bg(enabled ? t.solid : t.raised)
-          .text_color(enabled ? t.solid_foreground : t.dim)
-          .text_size(12.5)
-          .font_medium()
-          .when(enabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)))
-          .on_click((_e, cx) => {
-            if (enabled) this.push(cx);
-            cx.notify();
-          })
-          .child(this.pushing ? "Pushing…" : ready ? `Push ${ready}${notes ? " + notes" : ""} to agent` : notes ? "Push notes to agent" : "Push to agent"),
+          .child(this.pushButton(t, enabled, ready, notes))
+          .child(
+            h_flex()
+              .id("q-copy")
+              .tooltip("Copy the answers to paste into the agent yourself (cmd-shift-c)")
+              .flex_none()
+              .size(32)
+              .items_center()
+              .justify_center()
+              .rounded(8)
+              .border_1()
+              .border_color(t.input)
+              .bg(t.background)
+              .text_color(copyable ? t.foreground : t.dim)
+              .when(copyable, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
+              .on_click((_e, cx) => {
+                if (copyable) this.copy(cx);
+                cx.notify();
+              })
+              .child(svg("mods/questions/copy.svg").size(15)),
+          ),
       );
+  }
+
+  pushButton(t, enabled, ready, notes) {
+    return h_flex()
+      .id("q-push")
+      .h(32)
+      .px(14)
+      .items_center()
+      .rounded(8)
+      .border_1()
+      .border_color(enabled ? t.solid : t.input)
+      .bg(enabled ? t.solid : t.raised)
+      .text_color(enabled ? t.solid_foreground : t.dim)
+      .text_size(12.5)
+      .font_medium()
+      .when(enabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)))
+      .on_click((_e, cx) => {
+        if (enabled) this.push(cx);
+        cx.notify();
+      })
+      .child(this.pushing ? "Pushing…" : ready ? `Push ${ready}${notes ? " + notes" : ""} to agent` : notes ? "Push notes to agent" : "Push to agent");
   }
 
   smallButton(t, id, label, action, tip = null) {
