@@ -20,8 +20,9 @@ if [[ "$OSTYPE" == "darwin"* ]]; then
     export LDFLAGS="-L/opt/homebrew/opt/ruby/lib"
 
     DARWIN_PATHS=(
-      "$HOMEBREW_PREFIX/opt/gnu-sed/libexec/gnubin"  # gsed as sed
+      "$HOMEBREW_PREFIX/opt/gnu-sed/libexec/gnubin"    # gsed as sed
       "$HOMEBREW_PREFIX/opt/coreutils/libexec/gnubin"  # gdate as date and others
+      "$HOMEBREW_PREFIX/opt/diffutils/bin"             # cmp/diff/diff3/sdiff
       "$HOMEBREW_PREFIX/opt/ruby/bin"
     )
     export PATH="${(j.:.)DARWIN_PATHS}:$PATH"

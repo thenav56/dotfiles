@@ -12,6 +12,7 @@ tap "aws/tap", trusted: true
 # Core utils
 brew "mas"
 brew "coreutils"  # gdate
+brew "diffutils"  # diff
 brew "gnupg"
 brew "pinentry-mac"
 brew "bash"
