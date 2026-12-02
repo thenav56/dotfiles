@@ -3,5 +3,6 @@
 .DS_Store
 *.swp
 values.local.yaml
+TODO.local.md
 
 **/.claude/.cc-writes/
