@@ -7,6 +7,7 @@ import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { agents, checking, keys, layout, layoutOptions, openOverlay, props, run, setShared, shared, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace, sortMenu, sortOf, usageCard } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
+import { MachineIcons, machineGlyph } from "./machine-icons.js";
 import { SpaceList } from "./spaces.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
 
@@ -37,6 +38,7 @@ export default class SheetSide extends View {
     const persist = !checking();
     if (this.part === "spaces") {
       this.spaces = new SpaceList(cx, persist);
+      if (persist) this.machineIcons = new MachineIcons(cx);
       this.scroll = ScrollHandle.new();
     } else if (this.part === "agents") {
       this.agents = new AgentList(cx, persist);
@@ -50,7 +52,7 @@ export default class SheetSide extends View {
   button(t, id, glyph, label, action) {
     return h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(7)
       .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip(label)
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action).child(icon(glyph, 15));
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action).child(typeof glyph === "string" ? icon(glyph, 15) : glyph);
   }
 
   search(t, mac, width) {
@@ -111,14 +113,14 @@ export default class SheetSide extends View {
     const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
       .relative().when(Boolean(updates().app.ready), el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
     if (narrow) return h_flex().size_full().items_center().justify_center()
-      .child(this.button(t, "sheet-machines", machine ? "server" : "monitor", label, openMachines).w(22))
+      .child(this.button(t, "sheet-machines", machineGlyph(machine, 15, t.chrome), label, openMachines).w(22))
       .child(settings.w(22));
 
     // A hairline like the one over Agents: a long list ends here instead of running into the footer.
     return h_flex().size_full().px(8).items_center().justify_between().border_t(1).border_color(t.border)
       .child(h_flex().id("sheet-machines").h(28).min_w(0).px(8).gap(9).items_center().rounded(7)
         .text_size(12.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_click(openMachines)
-        .child(icon(machine ? "server" : "monitor", 15))
+        .child(machineGlyph(machine, 15, t.chrome))
         .child(div().min_w(0).truncate().child(label)).child(icon("chevron-down", 13)))
       .child(settings);
   }

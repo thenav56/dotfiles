@@ -2,6 +2,7 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
 import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
+import { machineGlyph } from "./machine-icons.js";
 
 export function formatShortcut(keys, mac) {
   const labels = mac
@@ -96,7 +97,7 @@ export class SidebarMenu {
     }
     return [
       ...[...next].map(([name, space]) => ({
-        label: name ?? "This computer", icon: name ? "server" : "monitor", checked: name === active,
+        label: name ?? "This computer", glyph: (size, t) => machineGlyph(name, size, t.popover), checked: name === active,
         action: () => {
           close();
           if (space) run("space.select", { id: space.id });
@@ -169,7 +170,7 @@ export class SidebarMenu {
             item.action();
             cx.notify();
           })
-          .child(icon(item.icon, 14).text_color(t.muted))
+          .child((item.glyph ? item.glyph(14, t) : icon(item.icon, 14)).text_color(t.muted))
           .child(div().flex_1().truncate().child(item.label))
           .when(Boolean(item.hint), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(item.hint)))
           .when(item.checked, el => el.child(icon("check", 14)))

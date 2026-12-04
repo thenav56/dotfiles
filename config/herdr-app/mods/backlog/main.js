@@ -9,7 +9,7 @@
 // Delete now). An offline machine shows its last known list, greyed.
 // Reloads every minute, on Refresh, and when shared "backlog.rev" changes.
 
-import { View, div, svg } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exec, machines, spaces, run, theme, notify, openOverlay, shared, checking } from "herdr";
 
@@ -22,6 +22,18 @@ const RESUME = `${PATHS}; claude-as backlog resume "$1" || { printf '\\nclaude-a
 const BIN_DAYS = 7;
 const POLL_MS = 60000;
 const ICON = "mods/workspace-chrome";
+// Machine icons as sheet-side-nav publishes them (its machine-icons.js): server / monitor
+// until it does; a VM gets a corner badge; `color` marks keep their brand color.
+const MACHINE_ICONS = "mods/sheet-side-nav/machine-icons";
+function machineGlyph(m, size, ring) {
+  const got = shared("machine.icons")?.[m ?? ""];
+  const glyph = (got?.color ? image : svg)(`${MACHINE_ICONS}/${got?.icon ?? (m === null ? "monitor" : "server")}.svg`).size(size).flex_none();
+  if (!got?.vm) return glyph;
+  const badge = Math.max(5, Math.round(size * 0.42));
+  return div().relative().flex_none().size(size).child(glyph)
+    .child(div().absolute().right(-2).bottom(-2).size(badge + 2).p(1).rounded(2.5).bg(ring)
+      .child(svg(`${MACHINE_ICONS}/vm-badge.svg`).size(badge)));
+}
 
 async function claudeAs(args, on) {
   const r = await exec("sh", ["-c", CLAUDE_AS, "sh", ...args], { on: on ?? null, timeout: 60000 });
@@ -297,7 +309,7 @@ export default class Backlog extends View {
         .hover((s) => s.text_color(t.foreground))
         .on_click((_e, cx) => this.toggle(cx, id))
         .child(svg(`${ICON}/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none())
-        .when(Boolean(icon), (el) => el.child(svg(`${ICON}/${icon}.svg`).size(13).flex_none()))
+        .when(Boolean(icon), (el) => el.child(typeof icon === "string" ? svg(`${ICON}/${icon}.svg`).size(13).flex_none() : icon))
         .child(div().truncate().child(label))
         .child(div().text_color(t.dim).child(String(count)))
         .children(extra ?? []);
@@ -314,7 +326,7 @@ export default class Backlog extends View {
         : g.l.state === "error" ? [div().id(`err-${id}`).tooltip(g.l.error ?? "").child(chip(g.l.why === "outdated" ? "claude-as outdated" : g.l.why === "missing" ? "no claude-as" : "unreachable", t.blocked))]
         : g.l.state === "loading" || g.l.state === "cached" ? [svg(`${ICON}/spinner.svg`).size(11).flex_none().text_color(t.dim).spin(900)]
         : [];
-      sections.push(header(id, g.m === null ? "monitor" : "server", nameOf(g.m), g.entries.length, status, true));
+      sections.push(header(id, machineGlyph(g.m, 13, t.background), nameOf(g.m), g.entries.length, status, true));
       if (this.folded.has(id)) continue;
       if (!g.entries.length) {
         const msg = g.l.state === "error" ? (problem ?? g.l.error ?? "Couldn't read its backlog.") : this.filter ? "Nothing matches." : "Nothing in the backlog. Archive an agent from its row in Agents.";

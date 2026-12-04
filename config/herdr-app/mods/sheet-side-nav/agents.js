@@ -14,6 +14,7 @@ import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, hc, run, shared, setShared, setAgentOrder, window, layoutOptions, openOverlay, closeOverlay, props } from "herdr";
 import { markFill, spaceMark } from "./spaces.js";
+import { machineGlyph } from "./machine-icons.js";
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 const urgency = status => rank[status] ?? 0;
@@ -227,9 +228,9 @@ export function usageCard(t, c) {
     .child(div().font_medium().text_color(t.muted).child(label))
     .child(div().font_medium().text_color(t.dim).child(String(count)));
   const rule = () => div().h(1).flex_none().mt(6).mb(6).bg(t.border);
-  // As the NavGroup machine headers: a server icon, or a monitor for this computer.
+  // As the NavGroup machine headers: the machine's icon (machine-icons.js).
   const machineRow = m => h_flex().h(CARD.machine).flex_none().gap(7).px(4).items_center().text_size(12)
-    .child(svg(`mods/workspace-chrome/${m.name ? "server" : "monitor"}.svg`).size(13).flex_none().text_color(t.muted))
+    .child(machineGlyph(m.name, 13, t.popover).text_color(t.muted))
     .child(div().flex_1().min_w(0).truncate().child(m.name ?? "This computer"))
     .child(div().flex_none().font_medium().text_color(t.dim).child(String(m.count)))
     .child(mark(t, m.status, true));
@@ -717,7 +718,7 @@ export class AgentList {
         const m = machineOf(agent);
         const id = `machine-${m ?? "local"}`;
         if (machineGroup?.id !== id) {
-          machineGroup = { id, machine: true, label: m ?? "This computer", icon: m ? "server" : "monitor", members: [], accounts: [...(acctsOn.get(m ?? "") ?? [])] };
+          machineGroup = { id, machine: true, name: m ?? null, label: m ?? "This computer", members: [], accounts: [...(acctsOn.get(m ?? "") ?? [])] };
           groups.push(machineGroup);
         }
         machineGroup.members.push(item);
@@ -740,7 +741,7 @@ export class AgentList {
       const header = h_flex().id(`agent-section-${g.id}`).mt(6).h(24).px(8).gap(7).flex_none().items_center()
         .text_size(11.5).font_semibold().text_color(t.muted).rounded(7).hover(s => s.bg(t.hover)).cursor_pointer()
         .on_click((_e, cx) => { open ? this.folded.add(g.id) : this.folded.delete(g.id); cx.notify(); })
-        .child(svg(`mods/workspace-chrome/${g.icon}.svg`).size(13).flex_none())
+        .child(machineGlyph(g.name, 13, t.chrome))
         .child(div().truncate().child(g.label))
         .child(div().font_medium().text_color(t.dim).child(String(g.members.length)))
         // The accounts its agents use, as tags: Claude before Codex, then by name.
