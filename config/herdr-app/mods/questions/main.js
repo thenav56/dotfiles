@@ -81,6 +81,25 @@ function roundOf(term) {
 const termByAddress = (address) => terminals().find((t) => t.address === address) ?? null;
 const shownTab = () => spaces().find((s) => s.active)?.tabs.find((t) => t.active)?.id ?? null;
 const windows = () => shared(WINDOWS) ?? {};
+// A fork window's size (− / + / Max on its bar). Keep SIZE_KEY, SIZES, sizeOf
+// and discussWindow in step with mods/discuss-bar, which reopens it resized.
+const SIZE_KEY = "questions.windowSize"; // fork address -> {step, max?}
+const SIZES = [[0.45, 0.5], [0.6, 0.65], [0.75, 0.8], [0.9, 0.92]];
+const DEFAULT_STEP = 1;
+const sizeOf = (address) => ({ step: DEFAULT_STEP, max: false, ...(shared(SIZE_KEY)?.[address] ?? {}) });
+function discussWindow(address, bar, size) {
+  const [width, height] = SIZES[size.step] ?? SIZES[DEFAULT_STEP];
+  const layout = {
+    type: "column",
+    children: [
+      { type: "block", size: { px: 30 }, content: { mod: "discuss-bar", props: bar } },
+      { type: "block", content: { terminal: address } },
+    ],
+  };
+  return size.max
+    ? { kind: "window", key: `questions-discuss-max:${address}`, width: 1, height: 1, at: { x: 0, y: 0 }, layout }
+    : { kind: "window", key: `questions-discuss:${address}`, width, height, layout };
+}
 function setWin(address, value) {
   const all = { ...windows() };
   if (value) all[address] = value;
@@ -498,19 +517,8 @@ export default class Questions extends View {
     const tab = this.agentTab();
     const d = discussOf(termByAddress(address));
     const q = this.history().find((r) => r.id === d?.round)?.questions.find((x) => x.id === d?.qid);
-    const id = openOverlay({
-      kind: "window",
-      key: `questions-discuss:${address}`,
-      width: 0.6,
-      height: 0.65,
-      layout: {
-        type: "column",
-        children: [
-          { type: "block", size: { px: 30 }, content: { mod: "discuss-bar", props: { terminal: address, tab, qid: d?.qid ?? "", title: [q?.title, d?.focus && `explain: ${d.focus}`].filter(Boolean).join(" · ") } } },
-          { type: "block", content: { terminal: address } },
-        ],
-      },
-    });
+    const title = [q?.title, d?.focus && `explain: ${d.focus}`].filter(Boolean).join(" · ");
+    const id = openOverlay(discussWindow(address, { terminal: address, tab, qid: d?.qid ?? "", title }, sizeOf(address)));
     setWin(address, { id, tab });
   }
 
@@ -520,6 +528,13 @@ export default class Questions extends View {
     const all = windows();
     const live = new Set(terminals().map((t) => t.address));
     for (const address of Object.keys(all)) if (live.size && !live.has(address)) setWin(address, null);
+    const sizes = shared(SIZE_KEY) ?? {};
+    const dead = Object.keys(sizes).filter((a) => live.size && !live.has(a));
+    if (dead.length) {
+      const kept = { ...sizes };
+      for (const a of dead) delete kept[a];
+      setShared(SIZE_KEY, kept);
+    }
     if (!this.target) return;
     const tab = this.agentTab();
     const shown = shownTab();
