@@ -14,7 +14,7 @@ import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, hc, run, shared, setShared, setAgentOrder, window, layoutOptions, openOverlay, closeOverlay, props } from "herdr";
 import { markFill, spaceMark } from "./spaces.js";
-import { machineGlyph } from "./machine-icons.js";
+import { compareMachines, machineGlyph } from "./machine-icons.js";
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 const urgency = status => rank[status] ?? 0;
@@ -172,7 +172,7 @@ function cardData(u, now) {
   };
 }
 
-// The machines an account's agents run on: this computer first, then by name; each with its
+// The machines an account's agents run on, in compareMachines order; each with its
 // agent count and their most urgent status.
 function cardMachines(c) {
   const byName = new Map();
@@ -181,7 +181,7 @@ function cardMachines(c) {
     m.count++;
     if (urgency(a.status) > urgency(m.status)) m.status = a.status;
   }
-  return [...byName.values()].sort((x, y) => (x.name != null) - (y.name != null) || (x.name ?? "").localeCompare(y.name ?? ""));
+  return [...byName.values()].sort((x, y) => compareMachines(x.name, y.name));
 }
 
 // The card's height showing `shown` of its agents (all by default), with a "+N more" line for the rest.
@@ -639,7 +639,7 @@ export class AgentList {
     const pinned = top.filter(item => item.agent.pinned);
     const rest = top.filter(item => !item.agent.pinned);
 
-    // NavGroup: machine, then space. This computer first, then machines by name;
+    // NavGroup: machine (compareMachines order), then space;
     // same-named spaces on one machine share a group, at their first one's place.
     const machineOfSpace = new Map(spaces().map(s => [s.id, s.machine]));
     const machineOf = a => machineOfSpace.get(a.space) ?? (a.address.includes("/") ? a.address.split("/")[0] : null);
@@ -648,7 +648,7 @@ export class AgentList {
     if (navGroup) {
       const first = new Map();
       rest.forEach(({ agent }, i) => { if (!first.has(nameKey(agent))) first.set(nameKey(agent), i); });
-      rest.sort((x, y) => mk(x.agent).localeCompare(mk(y.agent)) || first.get(nameKey(x.agent)) - first.get(nameKey(y.agent)));
+      rest.sort((x, y) => compareMachines(machineOf(x.agent), machineOf(y.agent)) || first.get(nameKey(x.agent)) - first.get(nameKey(y.agent)));
     }
 
     const ordered = [...pinned, ...rest];

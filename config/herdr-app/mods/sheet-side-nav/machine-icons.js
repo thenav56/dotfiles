@@ -9,7 +9,7 @@
 // take the text color.
 
 import { div, image, svg } from "gpui-kit";
-import { exec, machines, readTextFile, setShared, shared, spaces, window } from "herdr";
+import { appHome, exec, machines, readTextFile, setShared, shared, spaces, window } from "herdr";
 
 export const ICON_DIR = "mods/sheet-side-nav/machine-icons";
 // Brand-colored marks: the Tux and distros.
@@ -24,6 +24,19 @@ const WEEK = 7 * 24 * 3600 * 1000;
 const RETRY = 60 * 1000;
 
 const keyOf = name => name ?? "";
+
+// Machine order everywhere machines are grouped: this computer first, then the machines
+// named in machine-order.json (a JSON array of names) in that order, then the rest by name.
+// MachineIcons reads the file (at start and every 15s) into shared("machine.order").
+const ORDER_FILE = "mods/sheet-side-nav/machine-order.json";
+const machineOrder = () => { const o = shared("machine.order"); return Array.isArray(o) ? o : []; };
+// Comparator over machine names; null/undefined/"" is this computer.
+export const compareMachines = (a, b) => {
+  if (!a || !b) return !!a - !!b;
+  const order = machineOrder();
+  const rank = n => { const i = order.indexOf(n); return i < 0 ? order.length : i; };
+  return rank(a) - rank(b) || a.localeCompare(b);
+};
 
 export function machineIcon(name) {
   const got = shared("machine.icons")?.[keyOf(name)];
@@ -75,7 +88,18 @@ export class MachineIcons {
     cx.timer.every(15000, cx => { if (window()?.visible) this.tick(cx); });
   }
 
+  // machine-order.json -> shared("machine.order"). Absent file: no order; unparsable (mid-edit): keep the last.
+  async loadOrder() {
+    const text = await readTextFile(`${appHome()}/${ORDER_FILE}`).catch(() => null);
+    let order;
+    try { order = JSON.parse(text ?? "[]"); } catch { return; }
+    if (!Array.isArray(order)) return;
+    order = order.filter(n => typeof n === "string");
+    if (JSON.stringify(order) !== JSON.stringify(machineOrder())) setShared("machine.order", order);
+  }
+
   tick(cx) {
+    cx.spawn(() => this.loadOrder());
     const ready = new Map(machines().map(m => [keyOf(m.name), m.layout === "ready"]));
     const names = new Set([null, ...machines().map(m => m.name), ...spaces().map(s => s.machine ?? null)]);
     for (const name of names) {
