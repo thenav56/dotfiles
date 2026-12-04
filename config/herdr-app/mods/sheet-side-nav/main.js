@@ -4,8 +4,8 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, keys, layout, layoutOptions, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
-import { AgentList, groupedBySpace, sortMenu, sortOf } from "./agents.js";
+import { agents, checking, keys, layout, layoutOptions, openOverlay, props, run, setShared, shared, spaces, theme, updates, window } from "herdr";
+import { AgentList, groupedBySpace, sortMenu, sortOf, usageCard } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList } from "./spaces.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
@@ -26,6 +26,13 @@ export default class SheetSide extends View {
     const options = props();
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
     if (options?.sortMenu) { this.sortMenu = true; return; }
+    if (options?.usageCard) {
+      // Says it's open, so the sidebar knows when it's closed from here (see AgentList.usageFooter).
+      this.usageCard = options.usageCard;
+      this.overlay = options.overlay;
+      setShared("usage.card", this.overlay);
+      return;
+    }
     this.part = options?.part ?? "spaces";
     const persist = !checking();
     if (this.part === "spaces") {
@@ -34,6 +41,10 @@ export default class SheetSide extends View {
     } else if (this.part === "agents") {
       this.agents = new AgentList(cx, persist);
     }
+  }
+
+  async close() {
+    if (this.usageCard && shared("usage.card") === this.overlay) setShared("usage.card", null);
   }
 
   button(t, id, glyph, label, action) {
@@ -178,6 +189,7 @@ export default class SheetSide extends View {
     const t = theme();
     if (this.menu) return this.menu.render(t);
     if (this.sortMenu) return sortMenu(t);
+    if (this.usageCard) return usageCard(t, this.usageCard);
     const root = layout();
     const node = findNode(root, SIDEBAR.id);
     const width = node?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;

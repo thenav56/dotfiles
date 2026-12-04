@@ -1,7 +1,8 @@
 // Clone of the shipped sheet-side agents list (main layout), for main-nav. Local changes:
 // - NavGroup sort: machine headers, then same-named spaces merged per machine, a dot per
 //   space when a group holds several.
-// - Plan usage per account (Claude, Codex) at the foot of the list, in every sort.
+// - Plan usage per account (Claude, Codex) at the foot of the list, in every sort, with an
+//   agent count; hovering a row opens a card with reset times and the agents on it.
 // - Sub-agent records (in-process sub-agents a program reports) as helper rows, toggled
 //   from the sort menu (shared "agents.records", default on).
 // - The last-change time fades with age.
@@ -147,6 +148,117 @@ export function sortMenu(t) {
       .tooltip("In-process sub-agents a program reports, e.g. Claude Code's Agent tool"));
 }
 
+// The usage hover card: an account's windows with reset times, the machines its agents run
+// on, and the agents, most urgent first. A popup overlay (tooltips take only text), opened by AgentList.hoverUsage()
+// with a snapshot of the row's data as props; this mod renders it (main.js: props().usageCard).
+const CARD_WIDTH = 320;
+const CARD_DELAY = 450;
+const STALE = 3600000;
+// The gap the card keeps from the window's top.
+const CARD_MARGIN = 8;
+const CARD = { pad: 12, header: 34, gap: 12, window: 30, rule: 13, section: 22, machine: 24, agent: 24, more: 20, frame: 6 };
+
+function cardData(u, now) {
+  const left = r => (r && r * 1000 > now ? r * 1000 - now : null);
+  return {
+    app: u.app === "codex" ? "Codex" : "Claude",
+    who: u.app === "codex" ? u.email ?? (u.acct.includes(":") ? `ChatGPT account ${acctShort(u)}…` : "ChatGPT") : u.acct,
+    icon: u.program?.icon ?? null, tint: Boolean(u.program?.tint),
+    h5: livePct(u.h5, u.h5r, now), h5Left: left(u.h5r),
+    wk: livePct(u.wk, u.wkr, now), wkLeft: left(u.wkr),
+    ago: now - u.at * 1000,
+    agents: u.agents ?? [],
+  };
+}
+
+// The machines an account's agents run on: this computer first, then by name; each with its
+// agent count and their most urgent status.
+function cardMachines(c) {
+  const byName = new Map();
+  for (const a of c.agents) {
+    const m = byName.get(a.machine ?? "") ?? byName.set(a.machine ?? "", { name: a.machine, count: 0, status: null }).get(a.machine ?? "");
+    m.count++;
+    if (urgency(a.status) > urgency(m.status)) m.status = a.status;
+  }
+  return [...byName.values()].sort((x, y) => (x.name != null) - (y.name != null) || (x.name ?? "").localeCompare(y.name ?? ""));
+}
+
+// The card's height showing `shown` of its agents (all by default), with a "+N more" line for the rest.
+function cardHeight(c, shown = c.agents.length) {
+  const n = c.agents.length;
+  const machines = n ? CARD.rule + CARD.section + CARD.machine * cardMachines(c).length : 0;
+  const list = machines + (n ? CARD.rule + CARD.section + CARD.agent * shown + (shown < n ? CARD.more : 0) : 0);
+  return CARD.pad * 2 + CARD.header + CARD.gap + CARD.window * 2 + CARD.gap / 2 + list + CARD.frame;
+}
+
+// How many agents fit in `room` px: all when they do, else as many as leave room for "+N more".
+function cardFit(c, room) {
+  let shown = c.agents.length;
+  while (shown > 0 && cardHeight(c, shown) > room) shown--;
+  return shown;
+}
+
+const cardIcon = (c, size, t) => (!c.icon ? null : c.tint
+  ? svg(c.icon).size(size).flex_none().text_color(t.foreground)
+  : image(c.icon).size(size).flex_none());
+
+export function usageCard(t, c) {
+  const track = /^#[0-9a-f]{6}$/i.test(t.muted) ? t.muted + "40" : t.border;
+  const usageWindow = (label, v, left) => v_flex().h(CARD.window).flex_none().justify_center().gap(5)
+    .child(h_flex().items_center().gap(6).text_size(11.5)
+      .child(div().text_color(t.muted).child(label))
+      .child(div().flex_1())
+      .when(left != null, el => el.child(div().text_size(11).text_color(t.dim).child(`resets in ${age(left)}`)))
+      .child(div().w(38).text_right().text_size(12.5).font_semibold().text_color(pctTone(t, v)).child(v == null ? "–" : `${v}%`)))
+    .child(div().w_full().h(5).rounded(3).bg(track)
+      .when(v != null, el => el.child(div().h_full().rounded(3).bg(pctTone(t, v)).w(`${Math.max(2, Math.min(v, 100))}%`))));
+  // A pinned card can be reached: a click on an agent goes to it.
+  const agentRow = (a, i) => h_flex().id(`card-agent-${i}`).h(CARD.agent).flex_none().gap(7).px(4).items_center().rounded(5).text_size(12)
+    .when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
+    .on_click(() => { run("pane.focus", { pane: a.pane }); closeOverlay(props().overlay); })
+    .child(mark(t, a.status, true))
+    .when(Boolean(a.icon), el => el.child(cardIcon(a, 13, t)))
+    .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+      .child(div().min_w(0).flex_none().max_w(150).truncate().text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground).child(a.space))
+      .when(Boolean(a.detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${a.detail}`))))
+    .when(Boolean(a.machine), el => el.child(div().flex_none().h(16).px(5).flex().items_center().rounded(4)
+      .bg(t.hover).text_size(10).text_color(t.dim).child(a.machine)));
+  const section = (label, count) => h_flex().h(CARD.section).flex_none().gap(6).items_center().text_size(11.5)
+    .child(div().font_medium().text_color(t.muted).child(label))
+    .child(div().font_medium().text_color(t.dim).child(String(count)));
+  const rule = () => div().h(1).flex_none().mt(6).mb(6).bg(t.border);
+  // As the NavGroup machine headers: a server icon, or a monitor for this computer.
+  const machineRow = m => h_flex().h(CARD.machine).flex_none().gap(7).px(4).items_center().text_size(12)
+    .child(svg(`mods/workspace-chrome/${m.name ? "server" : "monitor"}.svg`).size(13).flex_none().text_color(t.muted))
+    .child(div().flex_1().min_w(0).truncate().child(m.name ?? "This computer"))
+    .child(div().flex_none().font_medium().text_color(t.dim).child(String(m.count)))
+    .child(mark(t, m.status, true));
+  const machines = cardMachines(c);
+  const shown = c.agents.slice(0, c.fit ?? c.agents.length);
+  const stale = c.ago > STALE;
+  return v_flex().size_full().overflow_hidden().p(CARD.pad).bg(t.popover).text_color(t.foreground)
+    .child(h_flex().h(CARD.header).flex_none().gap(9).items_center()
+      .child(cardIcon(c, 18, t) ?? div().text_color(t.muted).child(c.app))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().text_size(13).font_semibold().child(c.app))
+        .child(div().truncate().text_size(11).text_color(t.dim).child(c.who)))
+      .child(div().flex_none().text_size(11).text_color(stale ? t.ansi3 ?? t.working : t.dim)
+        .child(stale ? `stale · ${age(c.ago)} ago` : `${age(c.ago)} ago`)))
+    .child(div().h(CARD.gap).flex_none())
+    .child(usageWindow("5-hour", c.h5, c.h5Left))
+    .child(div().h(CARD.gap / 2).flex_none())
+    .child(usageWindow("Weekly", c.wk, c.wkLeft))
+    .when(c.agents.length > 0, el => el
+      .child(rule())
+      .child(section("Machines", machines.length))
+      .children(machines.map(machineRow))
+      .child(rule())
+      .child(section("Agents", c.agents.length))
+      .children(shown.map(agentRow))
+      .when(c.agents.length > shown.length, el => el.child(div().h(CARD.more).flex_none().px(4).flex().items_center()
+        .text_size(11).text_color(t.dim).child(`+${c.agents.length - shown.length} more`))));
+}
+
 // Agent address -> helpers folded (true) or shown (false), as the person last chose. Read fresh
 // each time: several copies of this mod share the store, and none may write over another's click.
 function helperChoices() {
@@ -163,6 +275,7 @@ export class AgentList {
     this.idleOpen = localStorage.getItem("idle.open") === "true";
     this.folded = new Set();
     this.pendingPins = new Map();
+    this.usageBox = {};
     this.writingPins = new Set();
     this.restoringPins = new Set();
     try { this.changed = JSON.parse(localStorage.getItem("agents.changed") ?? "{}"); }
@@ -370,7 +483,7 @@ export class AgentList {
   // At the foot of the list, a row per account the agents use (Claude, Codex):
   //   [icon] tc-labs        5h ▰▰▱▱ 70% · wk ▰▰▰▱ 59%
   // Each window a thin bar and its percent: muted under 50%, bright from 50%, the blocked
-  // color from 80%. Reset times are in the tooltip. No live window: no row (null).
+  // color from 80%. Hovering opens a card with reset times and the agents. No live window: no row (null).
   // A report over an hour old is dimmed.
   usageRow(t, u, all, now) {
     const h5 = livePct(u.h5, u.h5r, now);
@@ -389,25 +502,85 @@ export class AgentList {
     const email = u.app === "codex" ? u.email : u.acct;
     const acct = email ? email.split("@")[0] : all.filter(x => x.app === u.app).length > 1 ? acctShort(u) : "";
     const ago = now - u.at * 1000;
-    const tip = [
-      acctName(u),
-      `5h: ${pctOf(h5)}${resetIn(u.h5r) ? `, resets in ${resetIn(u.h5r)}` : ""}`,
-      `week: ${pctOf(wk)}${resetIn(u.wkr) ? `, resets in ${resetIn(u.wkr)}` : ""}`,
-      `reported ${age(ago)} ago`,
-    ].join("\n");
-    return h_flex().id(`usage-${u.acct}`).px(8).h(20).flex_none().gap(6).items_center().text_size(11).tooltip(tip)
+    const count = u.agents?.length ?? 0;
+    // Details (reset times, the agents) are in a hover card beside the sidebar: see usageCard().
+    return h_flex().id(`usage-${u.acct}`).px(8).h(20).flex_none().gap(6).items_center().text_size(11)
+      .rounded(5).when(this.card?.acct === u.acct, el => el.bg(this.card.pinned ? t.selected : t.hover))
+      .cursor_pointer().on_click((_e, cx) => this.clickUsage(u.acct, cx))
+      .on_mouse_move(e => { if (e.bounds) this.usageBox[u.acct] = { x: e.position.x - e.local_position.x, y: e.position.y - e.local_position.y, width: e.bounds.width, height: e.bounds.height }; })
+      .on_hover((over, cx) => (over ? this.hoverUsage(u.acct, cx) : this.leaveUsage(u.acct, cx)))
+      // Backup for the close: the pointer left the row though no hover-out came (the card took it).
+      .on_window_mouse_move((e, cx) => {
+        if (this.card?.acct !== u.acct || !e.bounds) return;
+        const { x, y } = e.local_position;
+        if (x < 0 || y < 0 || x > e.bounds.width || y > e.bounds.height) this.leaveUsage(u.acct, cx);
+      })
       .when(ago > 3600000, el => el.opacity(0.5))
       // The app's icon says which; its name only when the program has no icon.
       .child(pic ?? div().flex_none().text_color(t.muted).child(u.app))
       .when(Boolean(acct), el => el.child(div().min_w(0).truncate().text_color(t.dim).child(acct)))
+      // How many agents use this account (they're named in the hover card).
+      .when(count > 0, el => el.child(div().flex_none().font_medium().text_color(t.dim).child(String(count))))
       .child(div().flex_1())
       .child(usageWindow("5h", h5))
       .child(div().text_color(t.dim).child("·"))
       .child(usageWindow("wk", wk));
   }
 
+  // Resting on a usage row opens its card after a beat; leaving the row closes it. A pinned
+  // card (clicked) stays, and hovering another row leaves it be.
+  hoverUsage(acct, cx) {
+    this.cardWant = acct;
+    cx.timer.after(CARD_DELAY, cx => {
+      if (this.cardWant !== acct || this.card?.acct === acct || this.card?.pinned) return;
+      if (this.openCard(acct, false)) cx.notify();
+    });
+  }
+
+  leaveUsage(acct, cx) {
+    if (this.cardWant === acct) this.cardWant = null;
+    if (this.card?.acct !== acct || this.card.pinned) return;
+    this.closeCard();
+    cx.notify();
+  }
+
+  // A click pins the row's card (opening it if the hover hasn't yet); a click on a pinned
+  // row closes it. Esc or a click beside the card closes it too (the popup's own dismiss).
+  clickUsage(acct, cx) {
+    if (this.card?.acct === acct && this.card.pinned) this.closeCard();
+    else if (this.card?.acct === acct) this.card.pinned = true;
+    else this.openCard(acct, true);
+    cx.notify();
+  }
+
+  openCard(acct, pinned) {
+    const u = this.usage?.find(x => x.acct === acct);
+    const box = this.usageBox[acct];
+    if (!u || !box) return false;
+    this.closeCard();
+    const card = cardData(u, Date.now());
+    // Right of the sidebar, its foot level with the row's (the rows sit at the window's foot),
+    // growing up as far as the window's top: everything it holds, or as much as fits there.
+    const room = box.y + box.height - CARD_MARGIN;
+    card.fit = cardFit(card, room);
+    const height = Math.min(cardHeight(card, card.fit), room);
+    const at = { x: box.x + box.width + 14, y: box.y + box.height - height };
+    this.card = { acct, pinned, id: openOverlay({ mod: "sheet-side-nav", kind: "popup", width: CARD_WIDTH, height, at, props: { usageCard: card } }) };
+    return true;
+  }
+
+  closeCard() {
+    if (this.card) closeOverlay(this.card.id);
+    this.card = null;
+  }
+
   // The usage block under the list (after rows() ran); null when no account has a live window.
   usageFooter(t) {
+    // The card says it's open in shared "usage.card" (main.js); once it has and no longer does,
+    // it was closed from its side (Esc, a click beside it, an agent clicked).
+    const open = shared("usage.card");
+    if (this.card && open === this.card.id) this.card.seen = true;
+    else if (this.card?.seen) this.card = null;
     const now = Date.now();
     const rows = (this.usage ?? []).map(u => this.usageRow(t, u, this.usage, now)).filter(Boolean);
     if (!rows.length) return null;
@@ -484,9 +657,12 @@ export class AgentList {
     // terminals count too (e.g. a Codex run an agent started with `hc run`).
     // Claude before Codex, then by account. Read by usageFooter().
     // Also which accounts each machine's agents use, for the NavGroup machine headers' tags.
+    // And the agents on each account (an agent counts once, by its own or a helper's report).
+    const titles = labelsFor(ordered.map(({ agent }) => agent));
     const newest = new Map();
     const acctsOn = new Map();
-    for (const { agent: a } of ordered) {
+    const agentsOn = new Map();
+    for (const { agent: a, state } of ordered) {
       for (const x of [a, ...helpers.get(a.address).map(k => k.terminal)]) {
         const u = usageOf(byAddress.get(x.address));
         if (!u) continue;
@@ -494,9 +670,18 @@ export class AgentList {
         if (!((had?.at ?? -1) >= u.at)) newest.set(u.acct, { ...u, program: x.program ?? had?.program });
         const key = machineOf(a) ?? "";
         (acctsOn.get(key) ?? acctsOn.set(key, new Set()).get(key)).add(u.acct);
+        const { label, detail } = titles.get(a.address) ?? {};
+        (agentsOn.get(u.acct) ?? agentsOn.set(u.acct, new Map()).get(u.acct)).set(a.address, {
+          space: a.space_name || label || "", detail: a.space_name ? detail ?? null : null, machine: machineOf(a),
+          status: state ?? "idle", focused: Boolean(a.focused), pane: a.pane,
+          icon: a.program?.icon ?? null, tint: Boolean(a.program?.tint),
+        });
       }
     }
-    this.usage = [...newest.values()].sort((x, y) => x.app.localeCompare(y.app) || x.acct.localeCompare(y.acct));
+    const agentsOf = acct => [...(agentsOn.get(acct)?.values() ?? [])]
+      .sort((x, y) => urgency(y.status) - urgency(x.status) || x.space.localeCompare(y.space));
+    this.usage = [...newest.values()].map(u => ({ ...u, agents: agentsOf(u.acct) }))
+      .sort((x, y) => x.app.localeCompare(y.app) || x.acct.localeCompare(y.acct));
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
     if (rail) return ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
       .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
@@ -523,7 +708,6 @@ export class AgentList {
       }
     }
 
-    const titles = labelsFor(ordered.map(({ agent }) => agent));
     const shown = focused()?.agent;
     const groups = pinned.length ? [{ id: "pinned", label: "Pinned", members: pinned }] : [];
     let machineGroup = null;
