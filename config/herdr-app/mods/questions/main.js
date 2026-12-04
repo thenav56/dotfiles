@@ -750,7 +750,9 @@ export default class Questions extends View {
       if (b) body.child(b);
     }
     if (current) {
-      body.child(this.currentHeader(t, current));
+      // Each question's child index in the scroll body, for the progress bar's jump.
+      const first = (handoffElsewhere ? 1 : 0) + earlier.filter((r) => this.handoff?.round !== r.id && this.unsentBanner(t, r)).length;
+      this.qIndex = new Map(current.questions.map((q, i) => [q.id, first + i]));
       // Sent questions fold to one line; a click shows them in full.
       body.children(current.questions.map((q) => (current.answers?.[q.id]?.sent ? this.foldable(t, current, q) : this.card(t, current, q))));
       body.child(this.notesCard(t, current));
@@ -766,6 +768,8 @@ export default class Questions extends View {
         if (r.sentNotes?.length) body.child(this.notesCard(t, r, true));
       }
     }
+    // The round's header (topic, x/y answered, progress) stays pinned above the scroll.
+    if (current) root.child(div().flex_none().px(12).pt(12).child(this.currentHeader(t, current)));
     root.child(body);
 
     if (current && this.handoff?.round === current.id) root.child(this.handoffBanner(t, this.handoff));
@@ -871,10 +875,29 @@ export default class Questions extends View {
           .child(div().flex_none().text_size(11.5).text_color(t.dim).child(`${done}/${states.length} answered${sent ? ` · ${sent} sent` : ""}`)),
       )
       .child(
+        // A click on a segment scrolls its question into view; the hit area is
+        // taller than the 4px bar.
         h_flex()
           .gap(3)
-          .h(4)
-          .children(states.map((s) => div().flex_1().h(4).rounded(2).bg(s === "open" ? t.border : t.accent).when(s === "ready", (el) => el.opacity(0.45)))),
+          .my(-4)
+          .children(
+            states.map((s, i) => {
+              const q = r.questions[i];
+              return div()
+                .id(`q-bar-${q.id}`)
+                .flex_1()
+                .py(4)
+                .cursor_pointer()
+                .tooltip(q.title ? `${q.id}: ${q.title}` : q.id)
+                .on_click((_e, cx) => {
+                  const idx = this.qIndex?.get(q.id);
+                  if (idx == null) return;
+                  this.scroll.scroll_to_item(idx);
+                  cx.notify();
+                })
+                .child(div().h(4).rounded(2).bg(s === "open" ? t.border : t.accent).when(s === "ready", (el) => el.opacity(0.45)));
+            }),
+          ),
       );
   }
 
