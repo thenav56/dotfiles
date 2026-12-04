@@ -15,7 +15,7 @@ acct keys the account: the email for Claude, "codex:<ChatGPT account id>" for
 Codex, which also carries its login's "email" when auth.json's id token is
 that account. h5/wk: 5-hour and weekly used %, h5r/wkr: when each resets (absent when
 the agent didn't report that window). herdr-app's agents sidebar
-(config/herdr-app/mods/agents-nav) shows the newest report per account next to
+(config/herdr-app/mods/sheet-side-nav, agents.js) shows the newest report per account next to
 each machine name. Labels sync from remote machines too.
 
 Writes only when the numbers change, or every REFRESH seconds so `at` says how

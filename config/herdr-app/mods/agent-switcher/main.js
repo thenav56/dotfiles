@@ -4,7 +4,7 @@
 // ctrl+n/ctrl+p or mod+j/mod+k and Enter to go; Esc to leave.
 // Bound in keys.json as `mod.open:agent-switcher` (mod+d); mod+d again while open
 // goes to the picked row, so mod+d d flips between your last two agents.
-// The previous agent comes from shared "agents.recent", kept by agents-nav.
+// The previous agent comes from shared "agents.recent", kept by sheet-side-nav (agents.js).
 //
 // Mods can't import from outside their own folder, so the list code is shared
 // with space-switcher by copy; keep the two in step.

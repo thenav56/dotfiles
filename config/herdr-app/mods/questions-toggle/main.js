@@ -1,6 +1,6 @@
 // Open or close the question panel (mods/questions) in the focused tab.
 // Bound in keys.json as `mod.open:questions-toggle`, and run by the Questions
-// button in tabs-nav. Opens it to the right of the tab's agent (the one with a
+// button in sheet-tabs-nav. Opens it to the right of the tab's agent (the one with a
 // question round first, else an agent, else the focused pane) and hands it that
 // terminal as its target; if the tab already has one, closes it instead.
 //

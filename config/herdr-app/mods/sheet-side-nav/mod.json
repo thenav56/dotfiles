@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "cloned_from": {
+    "name": "sheet-side",
+    "version": "0.1.20"
+  },
+  "title": "Sheet sidebar (nav)"
+}

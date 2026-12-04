@@ -1,6 +1,6 @@
 // Show the Backlog tab: the one tab whose only pane is the `backlog` mod, in a
 // local space named "Backlog" (the backlog spans every machine, a space lives
-// on one). Run by the Backlog button in tabs-nav and by the "Archived to
+// on one). Run by the Backlog button in sheet-tabs-nav and by the "Archived to
 // backlog" toast. Makes the space and the tab when they're missing.
 //
 // Live data is empty during init() of a freshly opened overlay, so this waits

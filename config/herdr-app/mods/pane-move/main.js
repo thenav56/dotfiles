@@ -1,6 +1,6 @@
 // Move the focused pane's terminal to another tab or space (it keeps running).
 // Bound in keys.json as `mod.open:pane-move` (mod+shift+m); the pane header
-// (pane-nav) has a button that focuses its pane and opens this.
+// (sheet-pane-nav) has a button that focuses its pane and opens this.
 //
 // Rows: a new space, a new tab in each space, or beside the panes of an
 // existing tab (Enter: right of it, Shift+Enter: below). Type to filter;

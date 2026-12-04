@@ -1,5 +1,5 @@
 // Put a Claude Code agent's session away in the backlog, or edit a backlog entry.
-// Opened as a dialog by the archive button on an Agents row (agents-nav) with
+// Opened as a dialog by the archive button on an Agents row (sheet-side-nav) with
 // props {address, pane, machine, title, meta}, and by Edit in the Backlog tab
 // (mods/backlog) with props {edit: true, machine, id, title, note}.
 //
