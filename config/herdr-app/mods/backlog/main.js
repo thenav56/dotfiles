@@ -8,10 +8,11 @@
 // and Resume move an entry to the bin, where it stays 7 days (Restore, or
 // Delete now). An offline machine shows its last known list, greyed.
 // Reloads every minute, on Refresh, and when shared "backlog.rev" changes.
+// Publishes shared "backlog.count" (entries, bin left out) for the top bar's Backlog button.
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, machines, spaces, run, theme, notify, openOverlay, shared, checking } from "herdr";
+import { exec, machines, spaces, run, theme, notify, openOverlay, shared, setShared, checking } from "herdr";
 
 // hc runs commands without a login shell: put claude-as (~/.local/bin), uv and
 // claude-custom on PATH. Keep in step with backlog-archive.
@@ -124,6 +125,9 @@ export default class Backlog extends View {
       const cache = {};
       for (const [k, v] of Object.entries(this.lists)) if (v.state === "ok") cache[k] = { entries: v.entries, bin: v.bin, at: v.at };
       localStorage.setItem("cache", JSON.stringify(cache));
+      // For the top bar's Backlog button (sheet-tabs-nav): entries on every machine, bin left out.
+      const count = Object.values(this.lists).reduce((n, l) => n + (l.entries?.length ?? 0), 0);
+      if (shared("backlog.count") !== count) setShared("backlog.count", count);
       this.loading = false;
       cx.notify();
     });

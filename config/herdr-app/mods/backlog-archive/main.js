@@ -10,7 +10,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, hc, run, props, closeOverlay, theme, notify, setShared, checking } from "herdr";
+import { exec, hc, run, props, closeOverlay, theme, notify, shared, setShared, checking } from "herdr";
 
 // hc runs commands without a login shell: put claude-as (~/.local/bin), uv and
 // claude-custom on PATH.
@@ -55,7 +55,12 @@ export default class BacklogArchive extends View {
     cx.spawn(async (cx) => {
       try {
         if (this.edit) await this.save();
-        else await this.archive();
+        else {
+          await this.archive();
+          // The Backlog button's count, until the Backlog tab (if open) reloads it.
+          const n = shared("backlog.count");
+          if (typeof n === "number") setShared("backlog.count", n + 1);
+        }
         setShared("backlog.rev", Date.now());
         this.dismiss();
       } catch (e) {
