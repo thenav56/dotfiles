@@ -15,7 +15,7 @@
 // - Spaces without an agent as dim terminal rows (their front pane): in place in NavGroup and
 //   Grouped, a folded "No agent" section in Priority; toggled from the sort menu (shared
 //   "agents.empty", default on). Not in the agent order, counts, usage or the rail. Backlog
-//   spaces only for the current space's machine.
+//   spaces left out (the top bar's Backlog button goes there).
 
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
@@ -161,20 +161,18 @@ export function sortMenu(t) {
 
 // Spaces no agent is in, each with the pane it shows first: the active tab's focused
 // terminal, else its first, else any of the space's terminals, else a mod pane (e.g. Backlog);
-// none, a click selects the space. A Backlog space (mods/backlog, one per machine) shows only
-// for the machine of the space you're in.
+// none, a click selects the space. Backlog spaces (mods/backlog) aren't listed: the top bar's
+// Backlog button goes there.
 function emptySpaces(list) {
   const busy = new Set(list.map(a => a.space));
   const all = panes();
   const ps = all.filter(p => p.terminal);
-  const sp = spaces();
-  const current = sp.find(s => s.active)?.machine ?? null;
-  return sp.filter(s => !busy.has(s.id)).map(s => {
+  return spaces().filter(s => !busy.has(s.id)).map(s => {
     const tab = s.tabs.find(c => c.active) ?? s.tabs[0];
     const inTab = ps.filter(p => p.tab === tab?.id);
     const tabs = new Set(s.tabs.map(c => c.id));
     return { space: s, pane: inTab.find(p => p.focused) ?? inTab[0] ?? ps.find(p => tabs.has(p.tab)) ?? all.find(p => tabs.has(p.tab)) ?? null };
-  }).filter(e => e.pane?.mod !== "backlog" || (e.space.machine ?? null) === current);
+  }).filter(e => e.pane?.mod !== "backlog");
 }
 
 // The usage hover card: an account's windows with reset times, the machines its agents run
