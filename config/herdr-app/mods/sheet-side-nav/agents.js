@@ -9,11 +9,14 @@
 // - A viewed done agent stays in Done until left.
 // - Keeps shared "agents.recent" (agents you were in, latest first) for mods/agent-switcher.
 // - An archive button on Claude Code rows (mods/backlog-archive).
+// - NavGroup space headers lead with the space's mark (spaces.js spaceMark) or a folder
+//   icon (layout option "Space headers"); beside the mark, a leading emoji isn't repeated.
+// - Machine headers draw the machine's own icon (machine-icons.js).
 
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, hc, run, shared, setShared, setAgentOrder, window, layoutOptions, openOverlay, closeOverlay, props } from "herdr";
-import { markFill, spaceMark } from "./spaces.js";
+import { markFill, nameBesideMark, spaceMark } from "./spaces.js";
 import { compareMachines, machineGlyph } from "./machine-icons.js";
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
@@ -767,14 +770,17 @@ export class AgentList {
       const { id, label, members, state, nested: indent } = g;
       // NavGroup space headers lead with the space's mark (as the Spaces list draws it) or a
       // folder icon: the layout's "Space headers" option. A merged group shows its first space's.
-      const lead = !indent ? null : layoutOptions().space_headers === "folder"
+      const folder = layoutOptions().space_headers === "folder";
+      const lead = !indent ? null : folder
         ? svg("mods/workspace-chrome/folder.svg").size(13).flex_none().text_color(t.dim)
         : spaceMark(t, label, (shared("space.colors") ?? {})[g.space]);
+      // The mark already shows a leading emoji: don't repeat it in the name.
+      const title = indent && !folder ? nameBesideMark(label) : label;
       const idle = state === "idle";
       const open = idle ? this.idleOpen : !this.folded.has(id);
       const top = members.reduce((top, { agent }) => urgency(agent.status) > urgency(top) ? agent.status : top, null);
       const header = h_flex().id(`agent-section-${id}`).mt(indent ? 2 : 4).h(indent ? 22 : 26).px(8).gap(7).flex_none().items_center().text_size(11.5)
-        .text_color(idle ? t.muted : t[state] ?? t.dim).when(Boolean(lead), el => el.child(lead)).child(div().font_medium().truncate().child(label))
+        .text_color(idle ? t.muted : t[state] ?? t.dim).when(Boolean(lead), el => el.child(lead)).child(div().font_medium().truncate().child(title))
         .when(byPriority || !open, el => el.child(div().text_color(t.dim).child(String(members.length))))
         .rounded(7).hover(s => s.bg(t.hover)).cursor_pointer()
         .on_click((_e, cx) => {

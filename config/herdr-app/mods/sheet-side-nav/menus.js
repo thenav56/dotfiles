@@ -1,3 +1,6 @@
+// Clone of the shipped sheet-side/menus.js. Local change: the machine picker shows each
+// machine's own icon (machine-icons.js) instead of the server/monitor glyph.
+
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";

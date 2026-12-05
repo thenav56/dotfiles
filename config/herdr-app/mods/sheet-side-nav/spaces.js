@@ -2,6 +2,13 @@
 // grouped by machine when more than one is known. After a space's name, the repo
 // its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
 // switch, right-click for its menu, drag to reorder.
+//
+// Local changes over the shipped sheet-side/spaces.js (base: upstream/0.1.20/sheet-side):
+// - Machine headers: the machine's own icon (OS/distro, VM badge) from machine-icons.js, the
+//   connection dot moved to the top-right when the VM badge holds the bottom-right corner.
+// - Machines ordered by machine-order.json (compareMachines), not by name.
+// - Exports place() (for menus.js), spaceMark() and nameBesideMark() (for agents.js).
+// - The space menu opens as this mod ("sheet-side-nav"), not "sheet-side".
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -89,6 +96,11 @@ export const spaceMark = (t, name, color) => {
   if (lettersOn()) return letterMark(name || "?", fill, 15, 9);
   return h_flex().w(15).flex_none().items_center().justify_center()
     .child(emoji ? div().text_size(12).child(emoji) : div().size(8).rounded(3).bg(fill));
+};
+// The name to print beside a space's mark: without the leading emoji the mark already shows.
+export const nameBesideMark = (name) => {
+  const emoji = EMOJI.exec(name ?? "")?.[0];
+  return emoji ? name.slice(emoji.length).trimStart() || name : name;
 };
 
 const colorFill = (t, color) => typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color)
