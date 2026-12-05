@@ -824,14 +824,14 @@ export class AgentList {
         .child(machineGlyph(g.name, 13, t.chrome))
         .child(div().truncate().child(g.label))
         .when(agentCount(g.members) > 0, el => el.child(div().font_medium().text_color(t.dim).child(String(agentCount(g.members)))))
-        // The accounts its agents use, as tags: Claude before Codex, then by name.
+        .child(div().flex_1())
+        // The accounts its agents use, as tags on the right: Claude before Codex, then by name.
         .children(g.accounts.map(acct => newest.get(acct)).filter(Boolean)
           .sort((x, y) => x.app.localeCompare(y.app) || x.acct.localeCompare(y.acct))
           .map(u => div().id(`acct-${g.id}-${u.acct}`).flex_none().h(16).px(5).flex().items_center().rounded(4)
             // Bordered in its usage color (the busier of its live 5h and weekly windows); none live: plain.
             .border(1).border_color(tagTone(u))
             .bg(t.hover).text_size(10).font_medium().text_color(t.dim).tooltip(acctName(u)).child(acctLabel(u))))
-        .child(div().flex_1())
         .when(!open, el => el.child(svg("mods/workspace-chrome/chevron-right.svg").size(13).text_color(t.dim)));
       const divider = g === firstMachine && !pinned.length ? [] : [div().flex_none().h(1).mx(8).mt(6).bg(t.border)];
       return [...divider, header];
