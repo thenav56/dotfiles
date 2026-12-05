@@ -78,10 +78,14 @@ Usage:
                                   drop the flag; --purge deletes the archive.
                                   The flag is remembered for --undo (newest
                                   50, at most 30 days)
-  claude-as resume <id-prefix> [--as <sel>] [--force-resume] [-- <claude args>]
+  claude-as resume <id-prefix> [--as <sel> | --plain | --config-dir <dir>]
+                   [--force-resume] [-- <claude args>]
                                   resume one session without the picker (same
                                   dir change, archive restore and running
-                                  check as search)
+                                  check as search); --plain runs claude with
+                                  no CLAUDE_CONFIG_DIR, --config-dir with that
+                                  one, made absolute (via claude-custom when
+                                  on PATH); its projects/ is searched too
   claude-as backlog add --pid <pid> [--title T] [--note N] [--meta JSON]
                     [--no-kill]   put away the claude session running in
                                   <pid> or below: refused while it works or
@@ -99,6 +103,34 @@ Usage:
                                   an account, or a CLAUDE_CONFIG_DIR), in its
                                   dir; the entry moves to the bin. Backlog
                                   commands print one JSON object
+  claude-as herdr record          SessionStart hook: record the session of
+                                  $HC_TERMINAL_ID (herdr-core terminal) for
+                                  this boot; no-op outside one, never fails
+  claude-as herdr end             SessionEnd hook: mark that entry ended when
+                                  the user exits (prompt_input_exit, logout);
+                                  no-op outside hc, never fails
+  claude-as herdr save            record every claude running in an hc
+                                  terminal (also under a CLAUDE_CONFIG_DIR),
+                                  mark this boot's gone ones ended (by hand
+                                  before a reboot, and hourly)
+  claude-as herdr list [--boot current|previous|<prefix>] [--json]
+                                  recorded boots, and the sessions of the
+                                  previous boot and this one (--boot: of one
+                                  boot)
+  claude-as herdr restore [--boot previous|current|<prefix>] [--yes]
+                    [--force-resume]
+                                  reopen the sessions saved as running in the
+                                  previous boot and this one, newest per
+                                  session (--boot: in one boot), as they were
+                                  launched: typed into their terminal when it
+                                  is an idle zsh/bash/sh (checked again just
+                                  before), else in a new kept terminal in
+                                  their herdr space/tab. Skips sessions
+                                  running now, previous-boot ones seen in
+                                  this boot, without a transcript, or of a
+                                  terminal that is not kept or is a worker;
+                                  without --yes prints the plan. State:
+                                  ~/.local/share/claude-as/herdr-sessions.json
   claude-as remind add (--in DUR | --at WHEN) [--session ID] [--no-protect]
                    NOTE...        Telegram reminder (tg-notify) at a time. DUR
                                   30m/3h/2d/2w/1d12h; WHEN `YYYY-MM-DD HH:MM`
@@ -1548,18 +1580,27 @@ def undo_entry(session_id: str, cwd: str, store: dict) -> dict | None:
 
 
 def _write_json_atomic(path: Path, data) -> None:
-    """Write JSON to a tmp file next to `path`, then rename it over `path`."""
+    """Write JSON to a tmp file next to `path`, fsync it, rename it over
+    `path`, then fsync the dir so the rename survives a crash."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
     try:
         with open(tmp, "w") as fh:
             json.dump(data, fh, indent=2, sort_keys=True)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()
         raise
+    with contextlib.suppress(OSError):
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def save_protected(store: dict) -> None:
@@ -1613,15 +1654,53 @@ def _pid_alive(pid: int, proc_start, proc_root: Path) -> bool:
         return False
 
 
+def _abs_config_dir(val: str, pid, proc_root: Path | None = None) -> str | None:
+    """CLAUDE_CONFIG_DIR `val` of process `pid` as an absolute path: a
+    relative one is resolved against the process's cwd (None when that is
+    unreadable, as on macOS)."""
+    if os.path.isabs(val):
+        return os.path.normpath(val)
+    if IS_MAC:
+        return None
+    try:
+        cwd = os.readlink((proc_root or PROC_ROOT) / str(pid) / "cwd")
+    except OSError:
+        return None
+    return os.path.normpath(os.path.join(cwd, val))
+
+
+def _session_dirs(proc_root: Path | None = None) -> list[Path]:
+    """CLAUDE_HOME/sessions, then <dir>/sessions for each distinct
+    CLAUDE_CONFIG_DIR set by a running process; one per realpath."""
+    proc_root = proc_root or PROC_ROOT
+    procs = _mac_config_dir_procs() if IS_MAC else _proc_config_dir_procs(proc_root)
+    dirs = [CLAUDE_HOME / "sessions"]
+    for pid, _, val in procs:
+        path = _abs_config_dir(val, pid, proc_root) if val else None
+        if path:
+            dirs.append(Path(path) / "sessions")
+    out, seen = [], set()
+    for d in dirs:
+        real = os.path.realpath(d)
+        if real not in seen:
+            seen.add(real)
+            out.append(d)
+    return out
+
+
 def active_sessions(sessions_dir: Path | None = None,
                     proc_root: Path | None = None) -> dict[str, dict]:
-    """sessionId -> {pid, status, cwd, name} for running claude processes."""
-    sessions_dir = sessions_dir or CLAUDE_HOME / "sessions"
+    """sessionId -> {pid, status, cwd, name, proc_start, kind} for running
+    claude processes (kind: "interactive", or "" when the file has none).
+    Reads `sessions_dir`, else every dir of _session_dirs."""
     proc_root = proc_root or PROC_ROOT
-    try:
-        entries = list(os.scandir(sessions_dir))
-    except OSError:
-        return {}
+    dirs = [sessions_dir] if sessions_dir else _session_dirs(proc_root)
+    entries = []
+    for d in dirs:
+        try:
+            entries += list(os.scandir(d))
+        except OSError:
+            continue
     found: list[tuple[str, int, object, dict]] = []
     for entry in entries:
         stem, ext = os.path.splitext(entry.name)
@@ -1654,7 +1733,9 @@ def active_sessions(sessions_dir: Path | None = None,
             continue
         out[sid] = {"pid": pid, "status": str(data.get("status") or ""),
                     "cwd": str(data.get("cwd") or ""),
-                    "name": str(data.get("name") or "")}
+                    "name": str(data.get("name") or ""),
+                    "proc_start": data.get("procStart"),
+                    "kind": str(data.get("kind") or "")}
     return out
 
 
@@ -1730,9 +1811,37 @@ def session_index(projects_dir: Path | None = None,
             continue
         by_id[row["id"]] = row
 
+    return _with_query_fields(list(by_id.values()), store)
+
+
+def config_dir_transcripts(config_dir: str, prefix: str) -> list[Path]:
+    """Transcripts in `<config_dir>/projects` whose id starts with `prefix`;
+    none when that dir is the shared one (session_index covers it)."""
+    projects = Path(config_dir) / "projects"
+    if not prefix or os.path.realpath(projects) == os.path.realpath(_projects_dir()):
+        return []
+    return sorted(projects.glob(f"*/{glob.escape(prefix)}*.jsonl"))
+
+
+def config_dir_rows(config_dir: str, prefix: str,
+                    store: dict | None = None) -> list[dict]:
+    """Index rows (as session_index makes them) for config_dir_transcripts."""
+    rows = []
+    for path in config_dir_transcripts(config_dir, prefix):
+        try:
+            rows.append({**parse_session(path), "live": True})
+        except OSError:
+            continue
+    return _with_query_fields(rows, store)
+
+
+def _with_query_fields(rows: list[dict], store: dict | None) -> list[dict]:
+    """Add session_index's query-time fields (cwd_exists, protection, active);
+    newest first."""
+    if not rows:
+        return rows
     store = store if store is not None else load_protected()
     active = active_sessions()
-    rows = list(by_id.values())
     for row in rows:
         row["cwd_exists"] = bool(row["cwd"]) and os.path.isdir(row["cwd"])
         row["protected"], row["note"] = protection(row["id"], row["cwd"], store)
@@ -2375,9 +2484,10 @@ def resume_reminder(rid: str, *, selector: str | None, passthrough: list[str],
 
 
 def resume_row(row: dict, *, selector: str | None, passthrough: list[str],
-               force_resume: bool = False) -> int:
+               force_resume: bool = False, launcher: dict | None = None) -> int:
     """Resume one index row: refuse a running session, restore an archived-only
-    one, cd into its dir, launch as `selector` or `default`."""
+    one, cd into its dir, launch as `selector` or `default`, or as `launcher`
+    says when it is {"kind": "plain"} or {"kind": "config_dir", ...}."""
     if row["active"] and not force_resume:
         console.print(f"[yellow]already running:[/yellow] pid {row['active_pid']}, "
                       f"status {row['active_status'] or '?'}, cwd {row['cwd'] or '?'}"
@@ -2404,6 +2514,9 @@ def resume_row(row: dict, *, selector: str | None, passthrough: list[str],
                       f"{row['cwd'] or '(unknown)'} no longer exists — resuming "
                       f"from {os.getcwd()}")
     args = ["--resume", row["id"], *passthrough]
+    if launcher and launcher.get("kind") in ("plain", "config_dir"):
+        _exec_claude(args, launcher.get("config_dir"))  # execs
+        return 0
     if email is not None:
         launch(email, args)  # execs
         return 0
@@ -2843,30 +2956,43 @@ def _protect_main(args: list[str], passthrough: list[str], *, unprotect: bool) -
 # --- resume ------------------------------------------------------------------
 
 def cmd_resume(target: str, *, selector: str | None, passthrough: list[str],
-               force_resume: bool) -> int:
-    """Resume a session by id or unique prefix (no picker)."""
+               force_resume: bool, launcher: dict | None = None) -> int:
+    """Resume a session by id or unique prefix (no picker). With a
+    config_dir launcher, transcripts in <config_dir>/projects count too."""
     rows = session_index()
+    if launcher and launcher.get("kind") == "config_dir":
+        known = {r["id"] for r in rows}
+        rows += [r for r in config_dir_rows(str(launcher.get("config_dir")), target)
+                 if r["id"] not in known]
     sid = _resolve_session(target, (r["id"] for r in rows))
     _sync_quietly(rows)
     row = next(r for r in rows if r["id"] == sid)
     return resume_row(row, selector=selector, passthrough=passthrough,
-                      force_resume=force_resume)
+                      force_resume=force_resume, launcher=launcher)
 
 
 def _resume_main(args: list[str], passthrough: list[str]) -> int:
-    usage = ("[red]usage:[/red] claude-as resume <id-prefix> \\[--as <sel>] "
+    usage = ("[red]usage:[/red] claude-as resume <id-prefix> "
+             "\\[--as <sel> | --plain | --config-dir <dir>] "
              "\\[--force-resume] \\[-- <claude args>]")
     selector = None
+    launcher = None
     force_resume = False
     targets: list[str] = []
     it = iter(args)
     for arg in it:
-        if arg == "--as":
-            selector = next(it, None)
-            if selector is None:
-                console.print("[red]--as needs a value[/red]")
+        if arg in ("--as", "--config-dir"):
+            val = next(it, None)
+            if not val or (arg == "--config-dir" and val.startswith("--")):
+                console.print(f"[red]{arg} needs a value[/red]")
                 console.print(usage)
                 return 2
+            if arg == "--as":
+                selector = val
+            else:
+                launcher = {"kind": "config_dir", "config_dir": os.path.abspath(val)}
+        elif arg == "--plain":
+            launcher = {"kind": "plain"}
         elif arg == "--force-resume":
             force_resume = True
         elif arg.startswith("-"):
@@ -2875,11 +3001,11 @@ def _resume_main(args: list[str], passthrough: list[str]) -> int:
             return 2
         else:
             targets.append(arg)
-    if len(targets) != 1:
+    if len(targets) != 1 or (selector is not None and launcher is not None):
         console.print(usage)
         return 2
     return cmd_resume(targets[0], selector=selector, passthrough=passthrough,
-                      force_resume=force_resume)
+                      force_resume=force_resume, launcher=launcher)
 
 
 # --- backlog -----------------------------------------------------------------
@@ -3004,7 +3130,11 @@ def _proc_env(pid: int) -> dict[str, str] | None:
 
 def _launcher_of(pid: int) -> dict:
     """How the claude process `pid` was started (see BACKLOG_FILE)."""
-    val = (_proc_env(pid) or {}).get("CLAUDE_CONFIG_DIR")
+    return _launcher_from((_proc_env(pid) or {}).get("CLAUDE_CONFIG_DIR"))
+
+
+def _launcher_from(val: str | None) -> dict:
+    """The launcher (see BACKLOG_FILE) of a claude whose CLAUDE_CONFIG_DIR is `val`."""
     if not val:
         return {"kind": "plain"}
     norm = os.path.normpath(val)
@@ -3063,6 +3193,15 @@ def _terminate(pid: int, timeout: float = TERMINATE_SECS) -> bool:
                 return True
             time.sleep(0.1)
     return gone()
+
+
+def _nearest_dir(path: str) -> str | None:
+    """`path` when it is a dir, else its nearest surviving parent (a removed
+    worktree or subdir); None for no path or only `/` left."""
+    near = path
+    while near and near != os.path.dirname(near) and not os.path.isdir(near):
+        near = os.path.dirname(near)
+    return near if near and near != os.path.dirname(near) else None
 
 
 def _backlog_resolve(prefix: str, ids) -> tuple[str | None, str | None]:
@@ -3316,11 +3455,8 @@ def cmd_backlog_resume(target: str, *, passthrough: list[str], force_resume: boo
     if cwd and os.path.isdir(cwd):
         os.chdir(cwd)
     else:
-        # A removed worktree or subdir: its nearest surviving parent.
-        near = os.path.dirname(cwd) if cwd else ""
-        while near and near != os.path.dirname(near) and not os.path.isdir(near):
-            near = os.path.dirname(near)
-        if near and near != os.path.dirname(near):
+        near = _nearest_dir(cwd)
+        if near:
             os.chdir(near)
         print(f"warning: session dir {cwd or '(unknown)'} no longer exists — "
               f"resuming from {os.getcwd()}", file=sys.stderr)
@@ -3437,6 +3573,842 @@ def _backlog_main(args: list[str], passthrough: list[str]) -> int:
         return cmd_backlog_purge(target)
     return cmd_backlog_resume(target, passthrough=passthrough,
                               force_resume="--force-resume" in opts)
+
+
+# --- herdr -------------------------------------------------------------------
+
+# Claude sessions running in herdr-core (`hc`) terminals, recorded so `herdr
+# restore` can reopen them in their terminals after a reboot (the terminals
+# are `keep`: they come back with the same address and labels, as a shell).
+# HERDR_FILE = {"entries": {"<boot_id>:<terminal>": entry}}; an entry is
+#   {"boot_id", "terminal", "session_id", "cwd", "launcher", "herdr_space",
+#    "herdr_tab", "where", "title", "keep", "rm", "parent", "template",
+#    "name", "pid", "proc_start", "first_seen", "last_seen", "state"}
+# `launcher` is the backlog's (see BACKLOG_FILE) with an absolute config dir,
+# `title`, `keep`, `rm`, `parent` and `template` the terminal's (`hc get`),
+# `name` claude's session name. state is "running", or "ended" once `save`
+# finds the process gone, the SessionEnd hook (`end`) sees the user exit, or
+# the session is recorded in another terminal of the boot. One entry per boot
+# and terminal: a new session in the terminal (/clear, /resume, another
+# claude) replaces it; first_seen is when its session was first seen there.
+# The SessionStart hook (`record`), the SessionEnd hook (`end`) and `save` (by
+# hand and hourly) write it, locked with herdr-sessions.json.lock; the hooks
+# give up on the lock after HERDR_HOOK_LOCK_SECS. Entries of the newest
+# HERDR_KEEP_BOOTS boots seen in the last HERDR_KEEP_DAYS days are kept.
+HERDR_FILE = PROTECT_HOME / "herdr-sessions.json"
+HERDR_KEEP_BOOTS = 5
+HERDR_KEEP_DAYS = 30
+HERDR_HOOK_LOCK_SECS = 2.0
+BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
+HC_TIMEOUT_SECS = 10
+HC_RECORD_TIMEOUT_SECS = 2  # the SessionStart hook waits for `record`
+# A terminal whose foreground program is one of these (and no claude) takes
+# the resume command as typed input; shlex.join quotes for them.
+SHELLS = {"bash", "zsh", "sh"}
+# SessionEnd reasons that mean the user closed the session. `clear` and
+# `resume` start another session in the terminal (`record` replaces the
+# entry); `other` covers signals, so a shutdown leaves entries running.
+HERDR_END_REASONS = {"prompt_input_exit", "logout"}
+# `hc run` starts programs with a bare PATH; an interactive zsh supplies it.
+HC_RUN_SHELL = ("zsh", "-i", "-c", 'exec "$0" "$@"')
+# `hc get` fields kept from the terminal when a new session replaces an entry.
+TERMINAL_KEYS = ("herdr_space", "herdr_tab", "where", "title",
+                 "keep", "rm", "parent", "template")
+
+
+def boot_id() -> str:
+    """This boot's id (Linux boot_id, macOS kern.bootsessionuuid); "" when
+    unknown."""
+    if IS_MAC:
+        try:
+            return subprocess.run(["sysctl", "-n", "kern.bootsessionuuid"],
+                                  capture_output=True, text=True,
+                                  timeout=5).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+    try:
+        return BOOT_ID_FILE.read_text().strip()
+    except OSError:
+        return ""
+
+
+def _hc(*args: str, timeout: float = HC_TIMEOUT_SECS) -> subprocess.CompletedProcess | None:
+    """Run `hc <args>`; None when hc is missing or times out.
+
+    HC_TERMINAL_ID is left out: from inside a terminal, `hc send` wraps the text in an
+    `<hc from=...>` note, which a shell can't run.
+    """
+    env = {k: v for k, v in os.environ.items() if k != "HC_TERMINAL_ID"}
+    try:
+        return subprocess.run(["hc", *args], capture_output=True, text=True,
+                              timeout=timeout, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _hc_json(*args: str, timeout: float = HC_TIMEOUT_SECS) -> dict | None:
+    """`hc <args> --json` as a dict; None on failure or an error reply."""
+    proc = _hc(*args, "--json", timeout=timeout)
+    if proc is None or proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) and "error" not in data else None
+
+
+def _terminal_fields(info: dict | None) -> dict:
+    """TERMINAL_KEYS from an `hc get` reply (all None without one)."""
+    if not info:
+        return dict.fromkeys(TERMINAL_KEYS)
+    labels = info.get("labels") if isinstance(info.get("labels"), dict) else {}
+    return {"herdr_space": labels.get("herdr.space"),
+            "herdr_tab": labels.get("herdr.tab"),
+            "where": labels.get("where"),
+            "title": info.get("title"),
+            "keep": info.get("keep"), "rm": info.get("rm"),
+            "parent": info.get("parent"), "template": info.get("template")}
+
+
+def _foreground(info: dict | None) -> dict:
+    """The `foreground` of an `hc get` reply; {} when it has none."""
+    fg = (info or {}).get("foreground")
+    return fg if isinstance(fg, dict) else {}
+
+
+@contextlib.contextmanager
+def _herdr_locked(wait: float | None = None):
+    """Exclusive flock on HERDR_FILE.lock for a read-modify-write. With
+    `wait`, retries for that many seconds, then raises TimeoutError."""
+    lock = HERDR_FILE.with_name(f"{HERDR_FILE.name}.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, "a") as fh:
+        if wait is None:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"{lock} is busy") from None
+                    time.sleep(0.05)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def load_herdr() -> dict:
+    """HERDR_FILE's entries; missing = empty, unreadable = exit 1 (it is
+    written back, so never read it as empty)."""
+    try:
+        with open(HERDR_FILE) as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as exc:
+        err_console.print(f"[red]cannot read {HERDR_FILE}:[/red] {exc}")
+        raise SystemExit(1)
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, dict):
+        return {}
+    return {k: e for k, e in entries.items()
+            if isinstance(e, dict) and e.get("boot_id") and e.get("terminal")}
+
+
+def save_herdr(entries: dict) -> None:
+    _write_json_atomic(HERDR_FILE, {"entries": entries})
+
+
+def _herdr_prune(entries: dict, now: float | None = None) -> dict:
+    """Entries seen in the last HERDR_KEEP_DAYS days, of the newest
+    HERDR_KEEP_BOOTS boots."""
+    cutoff = (now if now is not None else time.time()) - HERDR_KEEP_DAYS * 86400
+    fresh = {k: e for k, e in entries.items()
+             if (ts := _iso_ts(e.get("last_seen"))) is not None and ts >= cutoff}
+    keep = {b["boot_id"] for b in herdr_boots(fresh)[:HERDR_KEEP_BOOTS]}
+    return {k: e for k, e in fresh.items() if e["boot_id"] in keep}
+
+
+def herdr_boots(entries: dict) -> list[dict]:
+    """[{boot_id, entries, running, last_seen}], newest last_seen first."""
+    boots: dict[str, dict] = {}
+    for e in entries.values():
+        b = boots.setdefault(e["boot_id"], {"boot_id": e["boot_id"], "entries": 0,
+                                            "running": 0, "last_seen": None, "_ts": 0.0})
+        b["entries"] += 1
+        b["running"] += e.get("state") == "running"
+        ts = _iso_ts(e.get("last_seen")) or 0.0
+        if b["last_seen"] is None or ts > b["_ts"]:
+            b["last_seen"], b["_ts"] = e.get("last_seen"), ts
+    out = sorted(boots.values(), key=lambda b: b["_ts"], reverse=True)
+    for b in out:
+        del b["_ts"]
+    return out
+
+
+def pick_boot(entries: dict, which: str | None, current: str) -> tuple[str | None, str | None]:
+    """(boot_id, None) for `which`: "previous" (or None) = the newest recorded
+    boot other than `current`, "current", or a unique boot_id prefix. Else
+    (None, error)."""
+    boots = [b["boot_id"] for b in herdr_boots(entries)]
+    if which in (None, "previous"):
+        prev = next((b for b in boots if b != current), None)
+        if prev is not None:
+            return prev, None
+        return None, "no recorded boot before this one"
+    if which == "current":
+        return current, None
+    if which in boots:
+        return which, None
+    cands = [b for b in boots if b.startswith(which)]
+    if len(cands) == 1:
+        return cands[0], None
+    if cands:
+        return None, f"ambiguous boot {which!r}: {', '.join(c[:8] for c in cands)}"
+    return None, f"no recorded boot {which!r}"
+
+
+def _seen_since(entry: dict, since: float | None) -> bool:
+    """The entry was written at or after `since` (last_seen has whole
+    seconds, so the second `since` falls in counts)."""
+    ts = _iso_ts(entry.get("last_seen"))
+    return since is not None and ts is not None and ts >= int(since)
+
+
+def _herdr_upsert(entries: dict, boot: str, terminal: str, fields: dict,
+                  now: str, *, keep_since: float | None = None) -> dict | None:
+    """Make `fields` the running entry of (boot, terminal), and end the boot's
+    other running entries of the same session. The terminal's fields are
+    kept when `fields` lacks them; the rest only while the session is the
+    same. Entries written at or after `keep_since` are left alone (None when
+    that leaves this one alone)."""
+    key = f"{boot}:{terminal}"
+    prev = entries.get(key) or {}
+    if prev and _seen_since(prev, keep_since):
+        return None
+    sid = fields.get("session_id")
+    same = prev.get("session_id") == sid
+    entry = dict(prev) if same else {k: prev[k] for k in TERMINAL_KEYS if k in prev}
+    entry.update({k: v for k, v in fields.items() if v not in (None, "")})
+    entry.update(boot_id=boot, terminal=terminal, state="running", last_seen=now,
+                 first_seen=(prev.get("first_seen") if same else None) or now)
+    entries[key] = entry
+    for k, other in entries.items():
+        if (k != key and other["boot_id"] == boot and sid
+                and other.get("session_id") == sid and other.get("state") == "running"
+                and not _seen_since(other, keep_since)):
+            other["state"] = "ended"
+    return entry
+
+
+def _ancestors(pid: int, table: dict[int, tuple[int, str]] | None = None) -> list[int]:
+    """Parent, grandparent, … of pid, below pid 1."""
+    if IS_MAC and table is None:
+        table = _proc_table()
+    out, seen, cur = [], {pid}, pid
+    while True:
+        if IS_MAC:
+            parent = (table or {}).get(cur, (None, ""))[0]
+        else:
+            raw = _ppid(PROC_ROOT / str(cur))
+            parent = int(raw) if raw and raw.isdigit() else None
+        if parent is None or parent <= 1 or parent in seen:
+            return out
+        out.append(parent)
+        seen.add(parent)
+        cur = parent
+
+
+def _start_key(proc_start, pid: int) -> tuple[int, int]:
+    """Sort key, later started last: Linux starttime, else the pid."""
+    start = str(proc_start or "")
+    return (int(start) if start.isdigit() else 0, pid)
+
+
+def herdr_sessions(infos: dict[str, dict | None] | None = None) -> dict[str, dict]:
+    """terminal -> {session_id, pid, proc_start, cwd, name, launcher}
+    for the interactive claude sessions running in hc terminals. A claude
+    started below another one (from its Bash tool) is skipped. Of several in
+    one terminal (suspended jobs) the one that is, or runs below, the
+    terminal's foreground process wins, else the later started. `infos`
+    caches `hc get` replies by terminal; the ones fetched here are added."""
+    infos = {} if infos is None else infos
+    active = active_sessions()
+    by_pid = {v["pid"]: (sid, v) for sid, v in active.items()}
+    table = _proc_table() if IS_MAC else None
+    cands: dict[str, list[dict]] = {}
+    for pid, (sid, act) in sorted(by_pid.items()):
+        if act["kind"] not in ("", "interactive"):
+            continue
+        env = _proc_env(pid) or {}
+        terminal = env.get("HC_TERMINAL_ID")
+        ancestors = _ancestors(pid, table)
+        if not terminal or any(a in by_pid for a in ancestors):
+            continue
+        cfg = env.get("CLAUDE_CONFIG_DIR")
+        cfg = (_abs_config_dir(cfg, pid) or cfg) if cfg else None
+        cands.setdefault(terminal, []).append(
+            {"session_id": sid, "pid": pid, "proc_start": act["proc_start"],
+             "cwd": act["cwd"], "name": act["name"], "launcher": _launcher_from(cfg),
+             "_ancestors": ancestors})
+    out: dict[str, dict] = {}
+    for terminal, group in cands.items():
+        pick = None
+        if len(group) > 1:
+            if terminal not in infos:
+                infos[terminal] = _hc_json("get", terminal)
+            fg = _foreground(infos[terminal]).get("pid")
+            if isinstance(fg, int):
+                pick = next((c for c in group
+                             if c["pid"] == fg or fg in c["_ancestors"]), None)
+        if pick is None:
+            pick = max(group, key=lambda c: _start_key(c["proc_start"], c["pid"]))
+        out[terminal] = {k: v for k, v in pick.items() if k != "_ancestors"}
+    return out
+
+
+def _session_file_of(pid: int) -> dict | None:
+    """`sessions/<pid>.json` (~/.claude, then $CLAUDE_CONFIG_DIR) when it
+    is the session file of that running process."""
+    dirs = [CLAUDE_HOME / "sessions"]
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        dirs.append(Path(os.path.abspath(os.environ["CLAUDE_CONFIG_DIR"])) / "sessions")
+    for d in dirs:
+        try:
+            with open(d / f"{pid}.json") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _is_claude(pid: int, table: dict[int, tuple[int, str]] | None) -> bool:
+    """pid runs the claude binary: its comm, exe or argv[0] is `claude`
+    (macOS: the first word of its command)."""
+    if IS_MAC:
+        cmd = (table or {}).get(pid, (0, ""))[1].split()
+        return bool(cmd) and os.path.basename(cmd[0]) == "claude"
+    d = PROC_ROOT / str(pid)
+    names = []
+    with contextlib.suppress(OSError):
+        names.append((d / "comm").read_text().strip())
+    with contextlib.suppress(OSError):
+        names.append(os.path.basename(os.readlink(d / "exe")))
+    with contextlib.suppress(OSError):
+        argv0 = (d / "cmdline").read_bytes().split(b"\0")[0]
+        names.append(os.path.basename(argv0.decode(errors="replace")))
+    return "claude" in names
+
+
+def _hook_claude() -> tuple[int, dict] | None:
+    """(pid, session file) of the claude running this hook: the nearest
+    claude ancestor, when its session file is that live process's. None
+    when it has none, or when another claude runs above it (a claude started
+    from a Bash tool)."""
+    table = _proc_table() if IS_MAC else None
+    procs = _mac_procs(set(_ancestors(os.getpid(), table))) if IS_MAC else {}
+
+    def alive(pid: int, data: dict) -> bool:
+        if IS_MAC:
+            return _mac_pid_alive(pid, data.get("procStart"), procs)
+        return _pid_alive(pid, data.get("procStart"), PROC_ROOT)
+
+    chain = _ancestors(os.getpid(), table)
+    for i, pid in enumerate(chain):
+        if not _is_claude(pid, table):
+            continue
+        data = _session_file_of(pid)
+        if data is None or not alive(pid, data):
+            return None
+        for above in chain[i + 1:]:
+            outer = _session_file_of(above)
+            if outer is not None and alive(above, outer):
+                return None
+        return pid, data
+    return None
+
+
+def _read_hook(hook_input: str) -> dict | None:
+    """The hook's JSON input; None for a subagent's or a non-object."""
+    try:
+        hook = json.loads(hook_input) if hook_input.strip() else {}
+    except ValueError:
+        hook = {}
+    if not isinstance(hook, dict) or hook.get("agent_id"):
+        return None
+    return hook
+
+
+def _hook_stdin() -> str:
+    return "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read()
+
+
+def _herdr_record(hook_input: str) -> None:
+    terminal = os.environ.get("HC_TERMINAL_ID")
+    if not terminal:
+        return
+    hook = _read_hook(hook_input)
+    if hook is None:
+        return
+    sid = hook.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    boot = boot_id()
+    if not isinstance(sid, str) or not sid or not boot:
+        return
+    found = _hook_claude()
+    if found is None:
+        return
+    pid, data = found
+    if data.get("kind") not in (None, "", "interactive"):
+        return
+    cfg = os.environ.get("CLAUDE_CONFIG_DIR")
+    fields = {"session_id": sid,
+              "cwd": hook.get("cwd") or data.get("cwd") or os.getcwd(),
+              "launcher": _launcher_from(os.path.abspath(cfg) if cfg else None),
+              "name": data.get("name"), "pid": pid,
+              "proc_start": data.get("procStart"),
+              **_terminal_fields(_hc_json("get", terminal,
+                                          timeout=HC_RECORD_TIMEOUT_SECS))}
+    with _herdr_locked(wait=HERDR_HOOK_LOCK_SECS):
+        entries = load_herdr()
+        _herdr_upsert(entries, boot, terminal, fields, _now_iso())
+        save_herdr(_herdr_prune(entries))
+
+
+def cmd_herdr_record() -> int:
+    """SessionStart hook: upsert the running entry of $HC_TERMINAL_ID for this
+    boot. Never fails: the hook must not break session start."""
+    try:
+        _herdr_record(_hook_stdin())
+    except BaseException:
+        pass
+    return 0
+
+
+def _herdr_end(hook_input: str) -> None:
+    terminal = os.environ.get("HC_TERMINAL_ID")
+    if not terminal:
+        return
+    hook = _read_hook(hook_input)
+    if hook is None or hook.get("reason") not in HERDR_END_REASONS:
+        return
+    sid = hook.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    boot = boot_id()
+    if not isinstance(sid, str) or not sid or not boot:
+        return
+    with _herdr_locked(wait=HERDR_HOOK_LOCK_SECS):
+        entries = load_herdr()
+        entry = entries.get(f"{boot}:{terminal}")
+        if not entry or entry.get("session_id") != sid or entry.get("state") != "running":
+            return
+        entry.update(state="ended", last_seen=_now_iso())
+        save_herdr(entries)
+
+
+def cmd_herdr_end() -> int:
+    """SessionEnd hook: mark the entry of $HC_TERMINAL_ID ended when the user
+    closed its session (HERDR_END_REASONS). Never fails."""
+    try:
+        _herdr_end(_hook_stdin())
+    except BaseException:
+        pass
+    return 0
+
+
+def _still_running(entry: dict, active: dict[str, dict]) -> bool:
+    """The entry's session still runs in its process."""
+    act = active.get(str(entry.get("session_id") or ""))
+    return bool(act and act["pid"] == entry.get("pid")
+                and str(act["proc_start"] or "") == str(entry.get("proc_start") or ""))
+
+
+def cmd_herdr_save() -> int:
+    """Upsert every claude session running in an hc terminal for this boot,
+    and mark this boot's running entries whose process is gone as ended.
+    Entries a hook wrote since the scan began are left alone."""
+    boot = boot_id()
+    if not boot:
+        err_console.print("[red]cannot read the boot id[/red]")
+        return 1
+    started = time.time()
+    infos: dict[str, dict | None] = {}
+    found = herdr_sessions(infos)
+    for t in found:
+        if t not in infos:
+            infos[t] = _hc_json("get", t)
+    active = active_sessions()
+    now = _now_iso()
+    ended = 0
+    with _herdr_locked():
+        entries = load_herdr()
+        for terminal, sess in found.items():
+            _herdr_upsert(entries, boot, terminal,
+                          {**sess, **_terminal_fields(infos[terminal])}, now,
+                          keep_since=started)
+        for e in entries.values():
+            if (e["boot_id"] == boot and e["terminal"] not in found
+                    and e.get("state") == "running" and not _seen_since(e, started)
+                    and not _still_running(e, active)):
+                e["state"] = "ended"
+                ended += 1
+        entries = _herdr_prune(entries)
+        save_herdr(entries)
+    missing = sum(1 for t in found if infos[t] is None)
+    print(f"herdr save: {len(found)} running, {ended} newly ended, boot {boot[:8]}, "
+          f"{len(entries)} entries kept"
+          + (f" ({missing} without hc labels)" if missing else ""))
+    return 0
+
+
+def _account_cell(launcher: dict | None) -> str:
+    launcher = launcher or {"kind": "plain"}
+    if launcher.get("kind") == "as":
+        return str(launcher.get("account") or "?")
+    if launcher.get("kind") == "config_dir":
+        return f"dir:{_tilde(str(launcher.get('config_dir') or '?'))}"
+    return "plain"
+
+
+def _boot_entries(entries: dict, boot: str) -> list[dict]:
+    return sorted((e for e in entries.values() if e["boot_id"] == boot),
+                  key=lambda e: e["terminal"])
+
+
+def herdr_saved_state(entries: dict, current: str) -> tuple[str | None, list[dict]]:
+    """(previous, rows): the newest recorded boot other than `current` (None
+    when there is none), and the entries of that boot then of `current`."""
+    prev = next((b["boot_id"] for b in herdr_boots(entries) if b["boot_id"] != current),
+                None)
+    rows = _boot_entries(entries, prev) if prev else []
+    return prev, rows + (_boot_entries(entries, current) if current else [])
+
+
+def _saved_label(prev: str | None, current: str) -> str:
+    """"boot <prev> previous + <current> current", each part when set."""
+    parts = ([f"{prev[:8]} previous"] if prev else []) + (
+        [f"{current[:8]} current"] if current else [])
+    return "boot " + " + ".join(parts)
+
+
+def cmd_herdr_list(which: str | None, as_json: bool) -> int:
+    """The recorded boots, and the entries of one boot or (default) of the
+    previous boot and this one."""
+    from rich.markup import escape
+    from rich.table import Table
+
+    current = boot_id()
+    entries = load_herdr()
+    if which is None:
+        prev, rows = herdr_saved_state(entries, current)
+        shown = [b for b in (prev, current) if b]
+    else:
+        boot, err = pick_boot(entries, which, current)
+        if boot is None:
+            err_console.print(f"[red]{err}[/red]")
+            return 1
+        rows, shown = _boot_entries(entries, boot), [boot]
+    boots = herdr_boots(entries)
+    if as_json:
+        print(json.dumps({**({"boot_id": shown[0]} if which is not None
+                             else {"boot_ids": shown}),
+                          "current_boot_id": current,
+                          "boots": boots, "entries": rows}, indent=2))
+        return 0
+    now = time.time()
+    bt = Table(title="boots", title_justify="left")
+    for col in ("boot", "entries", "running", "last seen"):
+        bt.add_column(col, no_wrap=True)
+    for b in boots:
+        mark = " (current)" if b["boot_id"] == current else ""
+        ts = _iso_ts(b["last_seen"])
+        bt.add_row(f"{b['boot_id'][:8]}{mark}", str(b["entries"]), str(b["running"]),
+                   f"{_age(ts, now)} ago" if ts is not None else "?")
+    if boots:
+        console.print(bt)
+    if not shown:
+        console.print("nothing saved")
+        return 0
+    for boot in shown:
+        mark = " (current)" if boot == current else (
+            " (previous)" if which is None else "")
+        boot_rows = [e for e in rows if e["boot_id"] == boot]
+        if not boot_rows:
+            console.print(f"no sessions recorded for boot {boot[:8]}{mark}")
+            continue
+        table = Table(title=f"sessions, boot {boot[:8]}{mark}", title_justify="left")
+        for col in ("terminal", "where", "state", "session", "cwd", "account", "last seen"):
+            table.add_column(col, overflow="fold" if col == "cwd" else None,
+                             no_wrap=col != "cwd")
+        for e in boot_rows:
+            ts = _iso_ts(e.get("last_seen"))
+            state = str(e.get("state") or "?")
+            table.add_row(e["terminal"], escape(str(e.get("where") or "")),
+                          f"[green]{state}[/green]" if state == "running"
+                          else f"[dim]{state}[/dim]",
+                          str(e.get("session_id") or "")[:8],
+                          escape(_tilde(str(e.get("cwd") or ""))),
+                          escape(_account_cell(e.get("launcher"))),
+                          f"{_age(ts, now)} ago" if ts is not None else "?")
+        console.print(table)
+    return 0
+
+
+def herdr_resume_argv(entry: dict, *, force_resume: bool = False) -> list[str]:
+    """`claude-as resume` argv that starts the entry's session the way it was
+    launched: `--as <email>`, nothing for `default`, `--plain` or
+    `--config-dir`."""
+    launcher = entry.get("launcher") or {"kind": "plain"}
+    argv = [_remind_exe(), "resume", str(entry["session_id"])]
+    if launcher.get("kind") == "as":
+        if launcher.get("account") != DEFAULT_NAME:
+            argv += ["--as", str(launcher.get("account"))]
+    elif launcher.get("kind") == "config_dir":
+        argv += ["--config-dir", str(launcher.get("config_dir"))]
+    else:
+        argv.append("--plain")
+    if force_resume:
+        argv.append("--force-resume")
+    return argv
+
+
+def herdr_run_argv(entry: dict, resume: list[str]) -> list[str]:
+    """`hc run` argv for a new kept terminal in the entry's herdr space and tab
+    running `resume`."""
+    labels = []
+    for key, label in (("herdr_space", "herdr.space"), ("herdr_tab", "herdr.tab")):
+        if entry.get(key):
+            labels += ["--label", f"{label}={entry[key]}"]
+    cwd = _nearest_dir(str(entry.get("cwd") or "")) or str(Path.home())
+    return ["hc", "run", "--json", "--bg", "--no-parent", "--keep", "--cwd", cwd,
+            *labels, "--", *HC_RUN_SHELL, *resume]
+
+
+def _reusable(info: dict | None, busy: set[str]) -> bool:
+    """The terminal is live, runs no claude, is not working, and has one of
+    SHELLS in the foreground (typed input goes to it)."""
+    if not info or info.get("state") != "live" or info.get("address") in busy:
+        return False
+    status = info.get("status")
+    if (status.get("state") if isinstance(status, dict) else status) == "working":
+        return False
+    fg = _foreground(info)
+    argv = fg.get("argv") if isinstance(fg.get("argv"), list) else []
+    name = fg.get("name") or (os.path.basename(str(argv[0])) if argv else "")
+    return bool(name) and name.lstrip("-") in SHELLS
+
+
+def _fg_key(info: dict | None) -> tuple:
+    """What `hc send` relies on: the terminal's state, status and foreground."""
+    fg = _foreground(info)
+    status = (info or {}).get("status")
+    return ((info or {}).get("state"),
+            status.get("state") if isinstance(status, dict) else status,
+            fg.get("pid"), fg.get("name"))
+
+
+def _restore_skip(entry: dict, transcripts: set[str]) -> str | None:
+    """Why the entry is not restored, if it is not: its terminal is not a
+    kept top-level one, or its session has no transcript."""
+    if entry.get("keep") is not True:
+        return "terminal not kept"
+    if entry.get("rm"):
+        return "terminal removed on exit"
+    if entry.get("parent"):
+        return f"worker of {entry['parent']}"
+    sid = str(entry["session_id"])
+    launcher = entry.get("launcher") or {}
+    if sid in transcripts or (
+            launcher.get("kind") == "config_dir" and any(
+                p.stem == sid for p in config_dir_transcripts(
+                    str(launcher.get("config_dir") or ""), sid))):
+        return None
+    return "no transcript"
+
+
+def herdr_plan(rows: list[dict], *, force_resume: bool,
+               current: str | None = None) -> list[dict]:
+    """[{entry, action, reason, command, resume, fg}] for the running entries
+    in `rows`, the newest per session. action: "skip" (the session runs now,
+    with `current` an entry of another boot whose session is in any entry of
+    `current` in `rows`, its terminal is not a kept top-level one, or it has
+    no transcript),
+    "send" (type the resume command into the terminal: it is an idle shell)
+    or "new" (`hc run` a terminal in the entry's space and tab). command is
+    the hc argv, resume the `claude-as resume` argv, fg the _fg_key the send
+    relies on."""
+    newest: dict[str, dict] = {}
+    seen = ({e.get("session_id") for e in rows if e["boot_id"] == current}
+            if current else set())
+    for e in rows:
+        sid = e.get("session_id")
+        if e.get("state") != "running" or not sid:
+            continue
+        if sid not in newest or (_iso_ts(e.get("last_seen")) or 0) > \
+                (_iso_ts(newest[sid].get("last_seen")) or 0):
+            newest[sid] = e
+    active = active_sessions()
+    transcripts = {r["id"] for r in session_index()}
+    busy = set(herdr_sessions())
+    plan = []
+    for e in rows:
+        if newest.get(e.get("session_id")) is not e:
+            continue
+        act = active.get(e["session_id"])
+        resume = herdr_resume_argv(e, force_resume=force_resume)
+        step = {"entry": e, "resume": resume, "fg": None}
+        if act and not force_resume:
+            plan.append({**step, "action": "skip", "command": None,
+                         "reason": f"already running: pid {act['pid']}"})
+            continue
+        why = ("seen this boot" if e["boot_id"] != current and e["session_id"] in seen
+               else _restore_skip(e, transcripts))
+        if why:
+            plan.append({**step, "action": "skip", "command": None, "reason": why})
+            continue
+        info = _hc_json("get", e["terminal"])
+        if _reusable(info, busy):
+            plan.append({**step, "action": "send", "reason": "idle shell",
+                         "fg": _fg_key(info),
+                         "command": ["hc", "send", e["terminal"], shlex.join(resume)]})
+            busy.add(e["terminal"])
+            continue
+        why = ("terminal gone" if not info or info.get("state") != "live"
+               else "terminal busy")
+        plan.append({**step, "action": "new", "reason": why,
+                     "command": herdr_run_argv(e, resume)})
+    return plan
+
+
+def cmd_herdr_restore(which: str | None, *, yes: bool, force_resume: bool) -> int:
+    """Reopen the sessions that were running in hc terminals in a boot, or
+    (default) in the previous boot and this one, skipping a previous-boot
+    session seen in this boot. Prints the plan unless `yes`. Before each
+    `hc send` the terminal is fetched again; when it is no longer the idle
+    shell the plan saw, the session starts in a new terminal instead."""
+    from rich.markup import escape
+
+    current = boot_id()
+    if not current:
+        err_console.print("[red]cannot read the boot id[/red]")
+        return 1
+    entries = load_herdr()
+    if which is None:
+        prev, rows = herdr_saved_state(entries, current)
+        if not rows:
+            console.print("nothing saved")
+            return 0
+        plan = herdr_plan(rows, force_resume=force_resume, current=current)
+        label = f"saved state ({_saved_label(prev, current)})"
+        title = f"restore: {label} vs now"
+    else:
+        boot, err = pick_boot(entries, which, current)
+        if boot is None:
+            hint = " (--boot current restores from this one)" if which == "previous" else ""
+            err_console.print(f"[red]{err}[/red]{hint}")
+            return 1
+        plan = herdr_plan(_boot_entries(entries, boot), force_resume=force_resume)
+        label = f"boot {boot[:8]}" + (" (current)" if boot == current else "")
+        title = f"restore from {label}"
+    if not plan:
+        console.print(f"nothing to restore from {label}")
+        return 0
+    console.print(f"[bold]{title}[/bold]" + ("" if yes else " — plan only"))
+    failed = 0
+    for step in plan:
+        e = step["entry"]
+        action = step["action"]
+        command = step["command"]
+        console.print(f"[bold]{e['terminal']}[/bold]  [cyan]{action}[/cyan] "
+                      f"({escape(step['reason'])})  {escape(str(e.get('where') or ''))}",
+                      highlight=False)
+        console.print(f"  cwd      {escape(_tilde(str(e.get('cwd') or '?')))}", highlight=False)
+        console.print(f"  session  {e['session_id']}"
+                      + (f" ({escape(str(e['name']))})" if e.get("name") else ""),
+                      highlight=False)
+        console.print(f"  account  {escape(_account_cell(e.get('launcher')))}", highlight=False)
+        if which is None:
+            console.print(f"  boot     {e['boot_id'][:8]} "
+                          f"({'current' if e['boot_id'] == current else 'prev'})",
+                          highlight=False)
+        if command is None:
+            continue
+        console.print(f"  command  {escape(shlex.join(command))}",
+                      highlight=False, soft_wrap=True)
+        if not yes:
+            continue
+        if action == "send":
+            fresh = _hc_json("get", e["terminal"])
+            if not _reusable(fresh, set(herdr_sessions())) or _fg_key(fresh) != step["fg"]:
+                action, command = "new", herdr_run_argv(e, step["resume"])
+                console.print("  [yellow]terminal changed[/yellow], new terminal instead: "
+                              f"{escape(shlex.join(command))}", highlight=False, soft_wrap=True)
+        proc = _hc(*command[1:])
+        if proc is None or proc.returncode != 0:
+            failed += 1
+            why = "hc not found or timed out" if proc is None else (
+                (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}")
+            console.print(f"  [red]failed:[/red] {escape(why)}", highlight=False)
+            continue
+        where = e["terminal"]
+        if action == "new":
+            with contextlib.suppress(ValueError):
+                got = json.loads(proc.stdout)
+                if isinstance(got, dict) and got.get("address"):
+                    where = got["address"]
+        console.print(f"  [green]{'sent' if action == 'send' else 'started'}[/green] in {where}",
+                      highlight=False)
+    if not yes and any(step["command"] for step in plan):
+        console.print("rerun with [bold]--yes[/bold] to do it")
+    elif failed:
+        todo = sum(1 for step in plan if step["command"])
+        console.print(f"[red]{failed} of {todo} failed[/red]")
+    return 1 if failed else 0
+
+
+def _herdr_main(args: list[str], passthrough: list[str]) -> int:
+    usage = ("[red]usage:[/red] claude-as herdr record | end | save"
+             " | list \\[--boot current|previous|<prefix>] \\[--json]"
+             " | restore \\[--boot previous|current|<prefix>] \\[--yes] \\[--force-resume]")
+    hooks = {"record": cmd_herdr_record, "end": cmd_herdr_end}
+    if args and args[0] in hooks:
+        return hooks[args[0]]()  # a hook never fails on its arguments
+    if not args or passthrough:
+        console.print(usage)
+        return 2
+    sub, rest = args[0], args[1:]
+    allowed = {"save": set(), "list": {"--boot", "--json"},
+               "restore": {"--boot", "--yes", "--force-resume"}}
+    if sub not in allowed:
+        console.print(usage)
+        return 2
+    opts: dict[str, str | bool] = {}
+    it = iter(rest)
+    for arg in it:
+        if arg not in allowed[sub]:
+            console.print(f"[red]unknown herdr {sub} argument:[/red] {arg}")
+            console.print(usage)
+            return 2
+        if arg == "--boot":
+            val = next(it, None)
+            if not val:
+                console.print("[red]--boot needs a value[/red]")
+                return 2
+            opts[arg] = val
+        else:
+            opts[arg] = True
+    if sub == "save":
+        return cmd_herdr_save()
+    boot = opts.get("--boot")
+    if sub == "list":
+        return cmd_herdr_list(boot, "--json" in opts)
+    return cmd_herdr_restore(boot, yes="--yes" in opts,
+                             force_resume="--force-resume" in opts)
 
 
 # --- remind ------------------------------------------------------------------
@@ -4825,6 +5797,8 @@ def main(argv: list[str]) -> int:
         return _resume_main(left[1:], passthrough)
     if left and left[0] == "backlog":
         return _backlog_main(left[1:], passthrough)
+    if left and left[0] == "herdr":
+        return _herdr_main(left[1:], passthrough)
     if left and left[0] == "accounts":
         extra = [a for a in left[1:] if a != "--json"]
         if extra or passthrough:

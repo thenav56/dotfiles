@@ -185,9 +185,11 @@ Rows show age, title (`/rename` title, else AI title, else first prompt),
 project dir and branch. The query also matches the first and last prompt and
 the session id. Picking a row `cd`s into the session's dir (or warns and stays
 put) and runs `claude --resume <id>` as `--as <sel>`, or as `default` without
-`--as`. `resume <id>` does the same without the picker. A running session is
-not resumed a second time (two writers on one transcript) unless you pass
-`--force-resume`.
+`--as`. `resume <id>` does the same without the picker; there `--plain` runs
+`claude-custom` (else `claude`) with no `CLAUDE_CONFIG_DIR` and `--config-dir
+<dir>` with that dir (made absolute); the id is also looked up in
+`<dir>/projects`, for transcripts stored only there. A running session is not resumed a second time (two
+writers on one transcript) unless you pass `--force-resume`.
 
 `--grep` is a case-insensitive fixed-string `rg` over the top-level
 transcripts. With `--list` and `--json`, query words filter rows by substring.
@@ -282,6 +284,79 @@ tab) as is.
 State: `~/.local/share/claude-as/backlog.json`
 (`{"entries": {id: entry}, "bin": {id: entry}}`), locked with
 `backlog.json.lock`.
+
+## herdr sessions after a reboot
+
+herdr-core (`hc`) terminals are kept: after a reboot each comes back with the
+same address and labels, as a shell in its last dir. `claude-as herdr` records
+which claude session ran in which terminal and reopens them.
+
+```bash
+claude-as herdr save                       # by hand before a reboot; hourly timer
+claude-as herdr list [--boot current|previous|<prefix>] [--json]
+claude-as herdr restore                    # plan: saved state vs now
+claude-as herdr restore --yes              # do it
+claude-as herdr restore --boot current     # one boot only
+```
+
+A SessionStart hook (`config/claude/settings.base.json`) runs `claude-as herdr
+record` in every session started in an hc terminal (`$HC_TERMINAL_ID` set). It
+records the session id, cwd, launcher (as the backlog stores it, with an
+absolute config dir), the terminal's `herdr.space`/`herdr.tab`/`where` labels
+and `keep`/`rm`/`parent`/`template`, and claude's pid. The claude is the
+nearest `claude` process above the hook, and only when its session file is
+that live process's. A new session in the same terminal (`/clear`, `/resume`)
+replaces the entry; a session recorded in another terminal ends its older
+entry. A claude started from another claude's Bash tool, and subagents, are
+not recorded.
+
+A SessionEnd hook (matcher `prompt_input_exit|logout`) runs `claude-as herdr
+end`, which marks the terminal's entry `ended` when the user exits. Other
+reasons leave it: `clear` and `resume` start a new session that `record`
+records, and `other` covers signals, so a shutdown leaves the boot's entries
+`running` for `restore`.
+
+Both hooks never fail, are no-ops outside hc or without a boot id, and give up
+after 2s when the state file is locked.
+
+`save` records every interactive claude running in an hc terminal and marks
+this boot's entries whose process is gone `ended`. Running sessions are read
+from `~/.claude/sessions` and from `<dir>/sessions` for each
+`CLAUDE_CONFIG_DIR` of a running process. When one terminal has several
+claudes (suspended jobs), the one at or below the terminal's foreground
+process wins, else the newest. Entries a hook wrote after the scan began are
+left as the hook wrote them.
+
+`restore` compares the saved state with now: it takes the `running` entries
+of the newest boot other than this one (when there is one) and of this boot,
+the newest per session, and skips sessions that run now (`--force-resume`
+reopens them too, passing the flag on), previous-boot sessions recorded in
+any entry of this boot, running or ended ("seen this boot": restored
+already, or restored and closed), sessions with no transcript, and terminals
+that are not `keep`, are `rm` or have a `parent` (workers). Each row names
+the boot it comes from. With no entries in either boot it prints `nothing
+saved`. `--boot previous|current|<prefix>` takes the `running` entries of
+that one boot only, without the "seen this boot" check; `--boot previous`
+fails when there is no earlier boot. `list` shows the sessions of both boots
+the same way, or of one with `--boot`. For each other one it runs `claude-as resume <id>` the way the
+session was launched (`--as <email>`, nothing for `default`, `--plain`,
+`--config-dir <dir>`):
+
+- typed into its terminal (`hc send`) when that terminal is live, runs no
+  claude, is not working and has zsh, bash or sh in the foreground; with
+  `--yes` the terminal is fetched again just before the send, and when it
+  changed the session goes to a new terminal instead,
+- else in a new kept terminal in the same herdr space and tab (`hc run --bg
+  --no-parent --keep --cwd <dir> --label herdr.space=… --label herdr.tab=…
+  -- zsh -i -c …`).
+
+Without `--yes` it prints the plan with each command and skip reason. With
+`--yes` it goes on past a failed step and exits 1 if any failed.
+
+State: `~/.local/share/claude-as/herdr-sessions.json`
+(`{"entries": {"<boot_id>:<terminal>": entry}}`), locked with
+`herdr-sessions.json.lock`. Entries of the newest 5 boots seen in the last 30
+days are kept.
 
 ## Reminders
 

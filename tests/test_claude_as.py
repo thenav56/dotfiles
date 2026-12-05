@@ -769,7 +769,8 @@ def test_active_sessions_detection(search_env, tmp_path):
     (home / "sessions" / "16.json").write_text("{broken")
     got = ca.active_sessions()
     assert set(got) == {"live", "nostart"}
-    assert got["live"] == {"pid": 10, "status": "working", "cwd": "/w", "name": ""}
+    assert got["live"] == {"pid": 10, "status": "working", "cwd": "/w", "name": "",
+                           "proc_start": "555", "kind": ""}
 
 
 def test_active_session_marker_and_refusal(protect_env, monkeypatch, capsys):
@@ -3104,6 +3105,7 @@ def test_mac_active_sessions(mac, search_env, monkeypatch):
                 "   13 Tue Nov  7 15:18:41 2026     /opt/homebrew/bin/claude\n")
 
     monkeypatch.setattr(ca, "_ps", ps)
+    monkeypatch.setattr(ca, "_mac_config_dir_procs", lambda: [])
     assert set(ca.active_sessions()) == {"live", "nostart"}
     assert seen == [["-axo", "pid=,lstart=,command="]]
 
@@ -3455,3 +3457,727 @@ def test_backlog_resume_missing_dir_uses_nearest_parent(backlog_env, monkeypatch
     assert os.getcwd() == os.path.realpath(repo)
     assert "no longer exists" in capsys.readouterr().err
     assert calls == [("default", ["--resume", "abc123"])]
+
+
+# --- herdr ------------------------------------------------------------------
+
+def _hproc(pid: int, ppid: int, start: str = "0", cmdline: bytes = b"claude\0") -> None:
+    """Fake /proc/<pid> with a parent and a starttime."""
+    d = ca.PROC_ROOT / str(pid)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "stat").write_text(f"{pid} (x) S {ppid} " + "0 " * 17 + f"{start} 0 0\n")
+    (d / "cmdline").write_bytes(cmdline)
+
+
+def _claude(pid: int, sid: str, terminal: str | None, *, start: str = "7", ppid: int = 1,
+            config_dir: str | None = "default", kind: str = "interactive",
+            cwd: str = "/w") -> None:
+    """A running claude session; config_dir "default" = accounts/default."""
+    _session_file(ca.CLAUDE_HOME, pid, sid, procStart=start, kind=kind, cwd=cwd,
+                  name=f"n-{sid}")
+    _hproc(pid, ppid, start)
+    env = {"HOME": "/h"}
+    if terminal:
+        env["HC_TERMINAL_ID"] = terminal
+    if config_dir == "default":
+        config_dir = str(ca.accounts_root() / "default")
+    if config_dir:
+        env["CLAUDE_CONFIG_DIR"] = config_dir
+    _environ(pid, **env)
+
+
+def _term(address: str, fg: str | None = "zsh", status: str | None = None, state: str = "live",
+          space: str = "sp1", tab: str = "tb1", fg_pid: int = 1, **kw) -> dict:
+    """An `hc get --json` reply (fg None: no foreground data)."""
+    return {"address": address, "argv": ["/usr/bin/zsh"], "state": state,
+            "foreground": {"argv": [fg], "name": fg, "pid": fg_pid} if fg else None,
+            "labels": {"herdr.space": space, "herdr.tab": tab, "where": f"{address} / 1"},
+            "status": {"app": "claude-code", "state": status} if status else None,
+            "title": f"title {address}", "keep": True, "rm": False, "parent": None,
+            "template": None, **kw}
+
+
+@pytest.fixture
+def herdr_env(search_env, tmp_path, monkeypatch):
+    """This boot is `boot-b`; `hc` is faked: `get` answers from `terms`,
+    `run` starts t99, a subcommand in `fail` exits 1. Every call is in `calls`."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(ca, "HERDR_FILE", tmp_path / "share" / "herdr-sessions.json")
+    boot = tmp_path / "boot_id"
+    boot.write_text("boot-b\n")
+    monkeypatch.setattr(ca, "BOOT_ID_FILE", boot)
+    monkeypatch.setattr(ca, "_remind_exe", lambda: "claude-as")
+    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    env = SimpleNamespace(terms={}, calls=[], fail=set())
+
+    def fake_hc(*args, timeout=10):
+        env.calls.append(list(args))
+        if args[0] == "get":
+            info = env.terms.get(args[1])
+            return subprocess.CompletedProcess(
+                ["hc", *args], 0 if info else 1,
+                stdout=json.dumps(info or {"error": "no such terminal"}), stderr="")
+        if args[0] in env.fail:
+            return subprocess.CompletedProcess(["hc", *args], 1, stdout="", stderr="boom")
+        out = json.dumps({"address": "t99"}) if args[0] == "run" else ""
+        return subprocess.CompletedProcess(["hc", *args], 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(ca, "_hc", fake_hc)
+    return env
+
+
+def _herdr_entries() -> dict:
+    return json.loads(ca.HERDR_FILE.read_text())["entries"]
+
+
+def _entry(boot: str, terminal: str, sid: str, *, state: str = "running",
+           last_seen: str | None = None, **kw) -> dict:
+    return {"boot_id": boot, "terminal": terminal, "session_id": sid, "state": state,
+            "cwd": "/w", "launcher": {"kind": "as", "account": "default"},
+            "herdr_space": "sp1", "herdr_tab": "tb1", "where": f"{terminal} / 1",
+            "keep": True, "rm": False,
+            "first_seen": last_seen or ca._now_iso(),
+            "last_seen": last_seen or ca._now_iso(), **kw}
+
+
+def _herdr_store(*entries: dict) -> None:
+    ca.save_herdr({f"{e['boot_id']}:{e['terminal']}": e for e in entries})
+
+
+def _transcript(sid: str, cwd: str = "/w", projects: Path | None = None) -> Path:
+    """A transcript of session `sid` (in the shared projects dir by default)."""
+    return _write((projects or ca.CLAUDE_HOME / "projects") / "-w" / f"{sid}.jsonl",
+                  [_user("hi", cwd=cwd)])
+
+
+OLD = "2026-12-04T00:00:00+00:00"
+
+
+def _hook(monkeypatch, payload: dict, *, pid: int = 900) -> None:
+    """Run as the hook: process `pid` under a shell (800) under claude (42),
+    with `payload` on stdin."""
+    import io
+
+    _hproc(pid, 800, cmdline=b"python\0")
+    _hproc(800, 42, cmdline=b"sh\0")
+    monkeypatch.setattr(ca.os, "getpid", lambda: pid)
+    monkeypatch.setattr(ca.sys, "stdin", io.StringIO(json.dumps(payload)))
+
+
+def test_herdr_record_upserts_and_replaces_on_new_session(herdr_env, monkeypatch):
+    _claude(42, "s1", "t1", ppid=40)
+    _hproc(40, 1, cmdline=b"uv\0")
+    monkeypatch.setenv("HC_TERMINAL_ID", "t1")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(ca.accounts_root() / "default"))
+    herdr_env.terms["t1"] = _term("t1", fg="uv")
+    _hook(monkeypatch, {"session_id": "s1", "cwd": "/w/sub", "source": "startup"})
+    assert ca.main(["herdr", "record"]) == 0
+    (e,) = _herdr_entries().values()
+    assert e["boot_id"] == "boot-b" and e["terminal"] == "t1"
+    assert (e["session_id"], e["cwd"], e["pid"], e["proc_start"], e["state"]) == \
+        ("s1", "/w/sub", 42, "7", "running")
+    assert e["launcher"] == {"kind": "as", "account": "default"}
+    assert (e["herdr_space"], e["herdr_tab"], e["where"]) == ("sp1", "tb1", "t1 / 1")
+    assert e["name"] == "n-s1" and e["title"] == "title t1"
+
+    # /clear in the same terminal: a new session id replaces the entry; the
+    # terminal's labels survive an hc failure.
+    del herdr_env.terms["t1"]
+    old = {**e, "first_seen": "2026-01-01T00:00:00+00:00"}
+    _herdr_store(old)
+    _hook(monkeypatch, {"session_id": "s2", "cwd": "/w", "source": "clear"})
+    assert ca.main(["herdr", "record"]) == 0
+    (e2,) = _herdr_entries().values()
+    assert e2["session_id"] == "s2"
+    assert e2["first_seen"] != old["first_seen"]
+    assert (e2["herdr_space"], e2["herdr_tab"]) == ("sp1", "tb1")
+
+    # The same session again keeps first_seen.
+    _hook(monkeypatch, {"session_id": "s2", "cwd": "/w", "source": "compact"})
+    assert ca.main(["herdr", "record"]) == 0
+    (e3,) = _herdr_entries().values()
+    assert e3["first_seen"] == e2["first_seen"]
+
+
+def test_herdr_record_noop_cases(herdr_env, monkeypatch):
+    _claude(42, "s1", "t1")
+    _hook(monkeypatch, {"session_id": "s1"})
+    assert ca.main(["herdr", "record"]) == 0            # no HC_TERMINAL_ID
+    assert not ca.HERDR_FILE.exists()
+    assert herdr_env.calls == []
+
+    monkeypatch.setenv("HC_TERMINAL_ID", "t1")
+    _hook(monkeypatch, {"session_id": "s1", "agent_id": "a1"})
+    assert ca.main(["herdr", "record"]) == 0            # a subagent
+    assert not ca.HERDR_FILE.exists()
+
+    # A claude started from another claude's Bash tool (42 runs below 30).
+    _claude(30, "outer", "t1", start="3")
+    _hproc(42, 30, "7")
+    _hook(monkeypatch, {"session_id": "s1"})
+    assert ca.main(["herdr", "record"]) == 0
+    assert not ca.HERDR_FILE.exists()
+
+
+def test_herdr_record_never_fails(herdr_env, monkeypatch):
+    _claude(42, "s1", "t1")
+    monkeypatch.setenv("HC_TERMINAL_ID", "t1")
+    ca.HERDR_FILE.parent.mkdir(parents=True)
+    ca.HERDR_FILE.write_text("{broken")
+    _hook(monkeypatch, {"session_id": "s1"})
+    assert ca.main(["herdr", "record"]) == 0
+    assert ca.HERDR_FILE.read_text() == "{broken"
+    _hook(monkeypatch, {"session_id": "s1"})
+    assert ca.main(["herdr", "record", "--unknown"]) == 0
+    monkeypatch.setattr(ca.sys, "stdin", __import__("io").StringIO("not json"))
+    assert ca.main(["herdr", "record"]) == 0
+
+
+def test_herdr_save_upserts_and_marks_dead_entries_ended(herdr_env, capsys):
+    _claude(42, "s1", "t1")
+    _claude(43, "s3", "t3", config_dir="/cfg/x")
+    _claude(44, "nested", "t1", ppid=42)               # from s1's Bash tool
+    _claude(45, "print", "t4", kind="sdk-cli")         # not interactive
+    _claude(46, "outside", None)                       # not in herdr
+    herdr_env.terms["t1"] = _term("t1", space="spA", tab="tbA")
+    _herdr_store(_entry("boot-b", "t2", "dead", pid=77, proc_start="1", last_seen=OLD),
+           _entry("boot-b", "t3", "s3", pid=43, proc_start="7", herdr_space="old",
+                  last_seen=OLD),
+           _entry("boot-a", "t9", "prev", pid=78, proc_start="1"))
+    assert ca.main(["herdr", "save"]) == 0
+    out = capsys.readouterr().out
+    assert "2 running, 1 newly ended, boot boot-b" in out
+    assert "(1 without hc labels)" in out
+    got = _herdr_entries()
+    assert set(got) == {"boot-b:t1", "boot-b:t2", "boot-b:t3", "boot-a:t9"}
+    t1 = got["boot-b:t1"]
+    assert (t1["session_id"], t1["state"], t1["herdr_space"], t1["pid"]) == ("s1", "running", "spA", 42)
+    assert got["boot-b:t2"]["state"] == "ended"
+    assert got["boot-b:t3"]["launcher"] == {"kind": "config_dir", "config_dir": "/cfg/x"}
+    assert got["boot-b:t3"]["herdr_space"] == "old"      # hc failed: kept
+    assert got["boot-a:t9"]["state"] == "running"        # other boots untouched
+
+
+def test_hc_runs_without_hc_terminal_id(monkeypatch):
+    # hc send from inside a terminal wraps the text in an <hc from=...> note.
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen["env"] = kw.get("env")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setenv("HC_TERMINAL_ID", "t1")
+    monkeypatch.setenv("HC_SCOPE", "s")
+    monkeypatch.setattr(ca.subprocess, "run", fake_run)
+    ca._hc("send", "t2", "echo hi")
+    assert "HC_TERMINAL_ID" not in seen["env"]
+    assert seen["env"]["HC_SCOPE"] == "s"
+
+
+def test_herdr_pick_boot_previous_current_prefix():
+    old, mid, now = "2026-12-01T00:00:00+00:00", "2026-12-02T00:00:00+00:00", ca._now_iso()
+    entries = {f"{b}:t1": _entry(b, "t1", "s", last_seen=ts)
+               for b, ts in (("aaa-1", old), ("aab-2", mid), ("ccc-3", now))}
+    assert ca.pick_boot(entries, None, "ccc-3") == ("aab-2", None)
+    assert ca.pick_boot(entries, "previous", "ccc-3") == ("aab-2", None)
+    assert ca.pick_boot(entries, "previous", "new-boot") == ("ccc-3", None)
+    assert ca.pick_boot(entries, "current", "ccc-3") == ("ccc-3", None)
+    assert ca.pick_boot(entries, "aaa", "ccc-3") == ("aaa-1", None)
+    assert ca.pick_boot(entries, "aa", "ccc-3")[0] is None
+    assert "ambiguous" in ca.pick_boot(entries, "aa", "ccc-3")[1]
+    assert ca.pick_boot(entries, "zz", "ccc-3")[0] is None
+    only = {"ccc-3:t1": entries["ccc-3:t1"]}
+    assert ca.pick_boot(only, None, "ccc-3") == (None, "no recorded boot before this one")
+    boots = ca.herdr_boots(entries)
+    assert [b["boot_id"] for b in boots] == ["ccc-3", "aab-2", "aaa-1"]
+    assert boots[0]["entries"] == 1 and boots[0]["running"] == 1
+
+
+def test_herdr_list_defaults_to_previous_and_current(herdr_env, capsys):
+    assert ca.main(["herdr", "list"]) == 0
+    assert "no sessions recorded for boot boot-b (current)" in capsys.readouterr().out
+    _herdr_store(_entry("boot-b", "t1", "cur"))
+    assert ca.main(["herdr", "list", "--json"]) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["boot_ids"] == ["boot-b"] and [e["session_id"] for e in got["entries"]] == ["cur"]
+    _herdr_store(_entry("boot-b", "t1", "cur"),
+           _entry("boot-a", "t2", "prev", last_seen="2026-12-01T00:00:00+00:00"))
+    assert ca.main(["herdr", "list", "--json"]) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["boot_ids"] == ["boot-a", "boot-b"]
+    assert [e["session_id"] for e in got["entries"]] == ["prev", "cur"]
+    assert [b["boot_id"] for b in got["boots"]] == ["boot-b", "boot-a"]
+    assert ca.main(["herdr", "list"]) == 0
+    out = capsys.readouterr().out
+    assert "sessions, boot boot-a (previous)" in out and "sessions, boot boot-b (current)" in out
+    assert ca.main(["herdr", "list", "--boot", "previous", "--json"]) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["boot_id"] == "boot-a" and [e["session_id"] for e in got["entries"]] == ["prev"]
+    assert ca.main(["herdr", "list", "--boot", "current"]) == 0
+    out = capsys.readouterr().out
+    assert "boot-b (current)" in out and "t1" in out
+    assert ca.main(["herdr", "list", "--boot", "nope"]) == 1
+    assert ca.main(["herdr", "list", "--bogus"]) == 2
+
+
+def test_herdr_resume_argv_reproduces_launch():
+    e = {"session_id": "sid"}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ca, "_remind_exe", lambda: "claude-as")
+        assert ca.herdr_resume_argv({**e, "launcher": {"kind": "as", "account": "default"}}) == \
+            ["claude-as", "resume", "sid"]
+        assert ca.herdr_resume_argv({**e, "launcher": {"kind": "as", "account": "a@x.org"}}) == \
+            ["claude-as", "resume", "sid", "--as", "a@x.org"]
+        assert ca.herdr_resume_argv({**e, "launcher": {"kind": "plain"}}) == \
+            ["claude-as", "resume", "sid", "--plain"]
+        assert ca.herdr_resume_argv(e) == ["claude-as", "resume", "sid", "--plain"]
+        assert ca.herdr_resume_argv({**e, "launcher": {"kind": "config_dir", "config_dir": "/c"}},
+                                    force_resume=True) == \
+            ["claude-as", "resume", "sid", "--config-dir", "/c", "--force-resume"]
+
+
+def test_resume_plain_and_config_dir(protect_env, monkeypatch):
+    execs = []
+    monkeypatch.setattr(ca, "_exec_claude", lambda args, cfg: execs.append((args, cfg)))
+    monkeypatch.setattr(ca, "launch_default", lambda args: pytest.fail("launched default"))
+    assert ca.main(["resume", "abc123", "--plain"]) == 0
+    assert ca.main(["resume", "abc123", "--config-dir", "/cfg/x"]) == 0
+    assert execs == [(["--resume", "abc123"], None), (["--resume", "abc123"], "/cfg/x")]
+    assert ca.main(["resume", "abc123", "--plain", "--as", "a@x.org"]) == 2
+    assert ca.main(["resume", "abc123", "--config-dir"]) == 2
+
+
+def _restore_setup(herdr_env, tmp_path):
+    """Previous boot boot-a: t1 idle shell, t2 runs nvim, t3 gone, t4's session
+    runs now, t5 ended, t6 idle but a new claude runs in it, t7 working."""
+    cwd = tmp_path / "proj"
+    cwd.mkdir()
+    prev = "2026-12-04T00:00:00+00:00"
+    _herdr_store(*[_entry("boot-a", t, f"s-{t}", last_seen=prev, cwd=str(cwd))
+             for t in ("t1", "t2", "t3", "t4", "t6", "t7")],
+           _entry("boot-a", "t5", "s-t5", state="ended", last_seen=prev),
+           _entry("boot-b", "t8", "cur"))
+    for t in ("t1", "t2", "t3", "t4", "t5", "t6", "t7"):
+        _transcript(f"s-{t}", cwd=str(cwd))
+    herdr_env.terms.update(t1=_term("t1"), t2=_term("t2", fg="nvim"), t4=_term("t4"),
+                           t6=_term("t6"), t7=_term("t7", status="working"))
+    _claude(50, "s-t4", "t40")
+    _claude(51, "other", "t6")
+    return cwd
+
+
+def test_herdr_restore_plan_only(herdr_env, tmp_path, capsys):
+    cwd = _restore_setup(herdr_env, tmp_path)
+    assert ca.main(["herdr", "restore"]) == 0
+    out = capsys.readouterr().out
+    assert {c[0] for c in herdr_env.calls} == {"get"}   # nothing sent or started
+    plan = {s["entry"]["terminal"]: s for s in ca.herdr_plan(
+        ca._boot_entries(ca.load_herdr(), "boot-a"), force_resume=False)}
+    assert {t: s["action"] for t, s in plan.items()} == {
+        "t1": "send", "t2": "new", "t3": "new", "t4": "skip", "t6": "new", "t7": "new"}
+    assert plan["t1"]["command"] == ["hc", "send", "t1", "claude-as resume s-t1"]
+    assert plan["t3"]["command"] == [
+        "hc", "run", "--json", "--bg", "--no-parent", "--keep", "--cwd", str(cwd),
+        "--label", "herdr.space=sp1", "--label", "herdr.tab=tb1", "--",
+        "zsh", "-i", "-c", 'exec "$0" "$@"', "claude-as", "resume", "s-t3"]
+    assert "already running: pid 50" in plan["t4"]["reason"]
+    assert "rerun with --yes" in out
+    assert "hc send t1 'claude-as resume s-t1'" in out
+
+
+def test_herdr_restore_yes_runs_and_continues_past_failures(herdr_env, tmp_path, capsys):
+    _restore_setup(herdr_env, tmp_path)
+    assert ca.main(["herdr", "restore", "--boot", "boot-a", "--yes"]) == 0
+    acts = [c for c in herdr_env.calls if c[0] != "get"]
+    assert [c[0] for c in acts] == ["send", "run", "run", "run", "run"]
+    assert acts[0] == ["send", "t1", "claude-as resume s-t1"]
+    assert "started in t99" in capsys.readouterr().out
+
+    herdr_env.calls.clear()
+    herdr_env.fail.add("send")
+    assert ca.main(["herdr", "restore", "--boot", "boot-a", "--yes"]) == 1
+    assert [c[0] for c in herdr_env.calls if c[0] != "get"] == ["send", "run", "run", "run", "run"]
+    out = capsys.readouterr().out
+    assert "failed: boom" in out and "1 of 5 failed" in out
+
+
+def test_herdr_restore_current_boot_and_errors(herdr_env, capsys):
+    _herdr_store(_entry("boot-b", "t1", "s1"))
+    _transcript("s1")
+    herdr_env.terms["t1"] = _term("t1")
+    assert ca.main(["herdr", "restore", "--boot", "previous"]) == 1   # no previous boot
+    assert "--boot current" in capsys.readouterr().err
+    assert ca.main(["herdr", "restore", "--boot", "current"]) == 0
+    assert "send" in capsys.readouterr().out
+    _claude(42, "s1", "t1")
+    assert ca.main(["herdr", "restore", "--boot", "current"]) == 0
+    out = capsys.readouterr().out
+    assert "skip" in out and "rerun with --yes" not in out
+    assert ca.main(["herdr", "restore", "--boot", "current", "--force-resume"]) == 0
+    assert "--force-resume" in capsys.readouterr().out
+    assert ca.main(["herdr"]) == 2
+    assert ca.main(["herdr", "restore", "--boot"]) == 2
+
+
+def _plan_by(rows_plan: list[dict]) -> dict[tuple[str, str], tuple[str, str]]:
+    return {(s["entry"]["boot_id"], s["entry"]["terminal"]): (s["action"], s["reason"])
+            for s in rows_plan}
+
+
+def _default_plan() -> dict[tuple[str, str], tuple[str, str]]:
+    prev, rows = ca.herdr_saved_state(ca.load_herdr(), "boot-b")
+    return _plan_by(ca.herdr_plan(rows, force_resume=False, current="boot-b"))
+
+
+def test_herdr_restore_default_without_previous_boot_uses_current(herdr_env, capsys):
+    _herdr_store(_entry("boot-b", "t1", "s1"), _entry("boot-b", "t2", "s2", state="ended"))
+    _transcript("s1")
+    _transcript("s2")
+    herdr_env.terms["t1"] = _term("t1")
+    assert ca.main(["herdr", "restore"]) == 0
+    out = capsys.readouterr().out
+    assert "restore: saved state (boot boot-b current) vs now — plan only" in out
+    assert "hc send t1 'claude-as resume s1'" in out and "(current)" in out
+    assert "t2" not in out                                  # ended this boot
+    assert {c[0] for c in herdr_env.calls} == {"get"}
+
+
+def test_herdr_restore_default_merges_previous_and_current(herdr_env, capsys):
+    """boot-a t1 dead, t2 seen this boot (ended), t3 seen this boot (running
+    now); boot-b t4 running but dead, t5 ended, t3 running now."""
+    _herdr_store(_entry("boot-a", "t1", "s1", last_seen=OLD),
+                 _entry("boot-a", "t2", "s2", last_seen=OLD),
+                 _entry("boot-a", "t3", "s3", last_seen=OLD),
+                 _entry("boot-b", "t6", "s2", state="ended"),
+                 _entry("boot-b", "t3", "s3"),
+                 _entry("boot-b", "t4", "s4"),
+                 _entry("boot-b", "t5", "s5", state="ended"))
+    for sid in ("s1", "s2", "s3", "s4", "s5"):
+        _transcript(sid)
+    herdr_env.terms.update(t1=_term("t1"), t4=_term("t4"))
+    _claude(42, "s3", "t3")
+    assert _default_plan() == {
+        ("boot-a", "t1"): ("send", "idle shell"),
+        ("boot-a", "t2"): ("skip", "seen this boot"),
+        ("boot-b", "t3"): ("skip", "already running: pid 42"),
+        ("boot-b", "t4"): ("send", "idle shell")}
+    assert ca.main(["herdr", "restore"]) == 0
+    out = capsys.readouterr().out
+    assert ("restore: saved state (boot boot-a previous + boot-b current) vs now"
+            " — plan only") in out
+    assert "boot-a (prev)" in out and "boot-b (current)" in out
+    assert "seen this boot" in out
+
+
+def test_herdr_restore_default_seen_this_boot_while_running(herdr_env):
+    """A previous-boot entry newer than the current one (clock skew) wins the
+    dedupe and is skipped: its session runs in this boot."""
+    _herdr_store(_entry("boot-a", "t1", "s1", last_seen="2026-12-05T10:00:00+00:00"),
+                 _entry("boot-b", "t2", "s1", last_seen="2026-12-05T09:00:00+00:00"))
+    _transcript("s1")
+    herdr_env.terms["t1"] = _term("t1")
+    assert _default_plan() == {("boot-a", "t1"): ("skip", "seen this boot")}
+
+
+def test_herdr_restore_default_dedupes_across_boots(herdr_env):
+    _herdr_store(_entry("boot-a", "t1", "s1", last_seen=OLD),
+                 _entry("boot-b", "t2", "s1"))
+    _transcript("s1")
+    herdr_env.terms.update(t1=_term("t1"), t2=_term("t2"))
+    assert _default_plan() == {("boot-b", "t2"): ("send", "idle shell")}
+
+
+def test_herdr_restore_explicit_boot_is_one_boot(herdr_env, capsys):
+    _herdr_store(_entry("boot-a", "t1", "s1", last_seen=OLD),
+                 _entry("boot-b", "t2", "s1", state="ended"),
+                 _entry("boot-b", "t3", "s3"))
+    _transcript("s1")
+    _transcript("s3")
+    herdr_env.terms.update(t1=_term("t1"), t3=_term("t3"))
+    assert ca.main(["herdr", "restore", "--boot", "previous"]) == 0
+    out = capsys.readouterr().out
+    assert "restore from boot boot-a — plan only" in out
+    assert "hc send t1 'claude-as resume s1'" in out       # no "seen this boot"
+    assert "t3" not in out and "  boot " not in out
+    assert ca.main(["herdr", "restore", "--boot", "current"]) == 0
+    out = capsys.readouterr().out
+    assert "restore from boot boot-b (current)" in out and "t1" not in out
+
+
+def test_herdr_restore_default_empty_state(herdr_env, capsys):
+    assert ca.main(["herdr", "restore"]) == 0
+    assert capsys.readouterr().out.strip() == "nothing saved"
+    _herdr_store(_entry("boot-b", "t1", "s1", state="ended"))
+    assert ca.main(["herdr", "restore"]) == 0
+    assert "nothing to restore from saved state (boot boot-b current)" in \
+        capsys.readouterr().out
+
+
+def test_herdr_prune_keeps_recent_boots(herdr_env):
+    now = time.time()
+    iso = lambda days: ca._iso_at(now - days * 86400)
+    entries = {f"b{i}:t1": _entry(f"b{i}", "t1", "s", last_seen=iso(i)) for i in range(7)}
+    entries["b0:t2"] = _entry("b0", "t2", "s", last_seen=iso(40))   # stale, current boot
+    entries["bad:t1"] = _entry("bad", "t1", "s", last_seen="garbage")
+    kept = ca._herdr_prune(entries, now)
+    assert sorted(kept) == ["b0:t1", "b1:t1", "b2:t1", "b3:t1", "b4:t1"]
+
+
+def test_write_json_atomic_fsyncs_file_and_dir(tmp_path, monkeypatch):
+    synced = []
+    real = os.fsync
+    monkeypatch.setattr(ca.os, "fsync", lambda fd: (synced.append(os.path.realpath(
+        f"/proc/self/fd/{fd}")), real(fd)))
+    target = tmp_path / "d" / "x.json"
+    ca._write_json_atomic(target, {"a": 1})
+    assert json.loads(target.read_text()) == {"a": 1}
+    assert len(synced) == 2
+    assert synced[0].startswith(str(tmp_path / "d" / "x.json.tmp-"))
+    assert synced[1] == str(tmp_path / "d")
+
+
+def test_herdr_save_leaves_entries_a_hook_wrote_during_the_scan(herdr_env, monkeypatch):
+    _claude(42, "s1", "t1")
+    herdr_env.terms["t1"] = _term("t1")
+    real = ca.herdr_sessions
+
+    def scan(infos=None):
+        found = real(infos)
+        # SessionStart hooks run between the scan and the lock.
+        _herdr_store(_entry("boot-b", "t1", "s-new", pid=42),
+                     _entry("boot-b", "t2", "s2", pid=77, proc_start="1"))
+        return found
+
+    monkeypatch.setattr(ca, "herdr_sessions", scan)
+    assert ca.main(["herdr", "save"]) == 0
+    got = _herdr_entries()
+    assert got["boot-b:t1"]["session_id"] == "s-new"
+    assert got["boot-b:t2"]["state"] == "running"
+
+
+def test_herdr_config_dir_sessions_are_seen(herdr_env, tmp_path, capsys):
+    cfg = tmp_path / "cfg"
+    _session_file(cfg, 47, "s-cfg", procStart="7", kind="interactive")
+    _hproc(47, 1, "7")
+    _environ(47, HC_TERMINAL_ID="t5", CLAUDE_CONFIG_DIR="cfg")   # relative to its cwd
+    (ca.PROC_ROOT / "47" / "cwd").symlink_to(tmp_path)
+    link = tmp_path / "link"
+    link.symlink_to(ca.CLAUDE_HOME)
+    _hproc(48, 1, cmdline=b"zsh\0")
+    _environ(48, CLAUDE_CONFIG_DIR=str(link))                    # same dir as ~/.claude
+    assert ca._session_dirs() == [ca.CLAUDE_HOME / "sessions", cfg / "sessions"]
+    assert "s-cfg" in ca.active_sessions()
+
+    herdr_env.terms["t5"] = _term("t5")
+    assert ca.main(["herdr", "save"]) == 0
+    e = _herdr_entries()["boot-b:t5"]
+    assert e["session_id"] == "s-cfg"
+    assert e["launcher"] == {"kind": "config_dir", "config_dir": str(cfg)}
+
+    _herdr_store(_entry("boot-a", "t5", "s-cfg", last_seen=OLD))
+    _transcript("s-cfg")
+    (step,) = ca.herdr_plan(ca._boot_entries(ca.load_herdr(), "boot-a"), force_resume=False)
+    assert step["action"] == "skip" and step["reason"] == "already running: pid 47"
+
+
+def test_resume_config_dir_finds_its_own_transcripts(protect_env, tmp_path, monkeypatch):
+    execs = []
+    monkeypatch.setattr(ca, "_exec_claude", lambda args, cfg: execs.append((args, cfg)))
+    cfg = tmp_path / "cfg"
+    _transcript("only1", projects=cfg / "projects")
+    with pytest.raises(SystemExit):
+        ca.main(["resume", "only1", "--plain"])
+    assert ca.main(["resume", "only", "--config-dir", str(cfg)]) == 0
+    monkeypatch.chdir(tmp_path)
+    assert ca.main(["resume", "abc123", "--config-dir", "cfg"]) == 0   # made absolute
+    assert execs == [(["--resume", "only1"], str(cfg)), (["--resume", "abc123"], str(cfg))]
+    assert ca.main(["resume", "abc123", "--config-dir", "--plain"]) == 2
+
+
+def test_herdr_restore_skips_sessions_without_transcript(herdr_env, tmp_path):
+    cfg = tmp_path / "cfg"
+    _transcript("s-cfg", projects=cfg / "projects")
+    launcher = {"kind": "config_dir", "config_dir": str(cfg)}
+    _herdr_store(_entry("boot-a", "t1", "s-none", last_seen=OLD),
+                 _entry("boot-a", "t2", "s-cfg", last_seen=OLD, launcher=launcher))
+    herdr_env.terms.update(t1=_term("t1"), t2=_term("t2"))
+    plan = {s["entry"]["terminal"]: s for s in ca.herdr_plan(
+        ca._boot_entries(ca.load_herdr(), "boot-a"), force_resume=False)}
+    assert (plan["t1"]["action"], plan["t1"]["reason"]) == ("skip", "no transcript")
+    assert plan["t2"]["action"] == "send"
+
+
+def test_herdr_end_marks_closed_sessions_ended(herdr_env, monkeypatch):
+    import io
+
+    def end(payload: dict) -> dict:
+        monkeypatch.setattr(ca.sys, "stdin", io.StringIO(json.dumps(payload)))
+        assert ca.main(["herdr", "end"]) == 0
+        return _herdr_entries()["boot-b:t1"]
+
+    _herdr_store(_entry("boot-b", "t1", "s1", last_seen=OLD))
+    assert end({"session_id": "s1", "reason": "prompt_input_exit"})["state"] == "running"
+    monkeypatch.setenv("HC_TERMINAL_ID", "t1")                 # only inside hc
+    for reason in ("clear", "resume", "other", None):
+        assert end({"session_id": "s1", "reason": reason})["state"] == "running"
+    assert end({"session_id": "s2", "reason": "logout"})["state"] == "running"
+    assert end({"session_id": "s1", "reason": "prompt_input_exit", "agent_id": "a"})["state"] \
+        == "running"
+    e = end({"session_id": "s1", "reason": "prompt_input_exit"})
+    assert e["state"] == "ended" and e["last_seen"] != OLD
+    _herdr_store(_entry("boot-b", "t1", "s1"))
+    assert end({"session_id": "s1", "reason": "logout"})["state"] == "ended"
+    monkeypatch.setattr(ca.sys, "stdin", io.StringIO("not json"))
+    assert ca.main(["herdr", "end", "--bogus"]) == 0
+
+
+def test_herdr_one_session_in_two_terminals(herdr_env, monkeypatch):
+    _claude(42, "s1", "t2")
+    monkeypatch.setenv("HC_TERMINAL_ID", "t2")
+    _herdr_store(_entry("boot-b", "t1", "s1", last_seen=OLD),
+                 _entry("boot-a", "t1", "s1", last_seen=OLD))
+    _hook(monkeypatch, {"session_id": "s1"})
+    assert ca.main(["herdr", "record"]) == 0
+    got = _herdr_entries()
+    assert got["boot-b:t2"]["state"] == "running"
+    assert got["boot-b:t1"]["state"] == "ended"
+    assert got["boot-a:t1"]["state"] == "running"              # other boots untouched
+
+    _transcript("s-x")
+    _herdr_store(_entry("boot-a", "t1", "s-x", last_seen="2026-12-04T00:00:00+00:00"),
+                 _entry("boot-a", "t2", "s-x", last_seen="2026-12-04T01:00:00+00:00"))
+    herdr_env.terms.update(t1=_term("t1"), t2=_term("t2"))
+    plan = ca.herdr_plan(ca._boot_entries(ca.load_herdr(), "boot-a"), force_resume=False)
+    assert [s["entry"]["terminal"] for s in plan] == ["t2"]
+
+
+def test_herdr_hook_uses_the_nearest_live_claude(herdr_env, monkeypatch):
+    monkeypatch.setenv("HC_TERMINAL_ID", "t1")
+    # The nearest claude (42) has no session file; an outer one (30) does.
+    _claude(30, "outer", "t1", start="3")
+    _hproc(42, 30, "7")
+    _hook(monkeypatch, {"session_id": "s1"})
+    assert ca._hook_claude() is None
+    assert ca.main(["herdr", "record"]) == 0
+    assert not ca.HERDR_FILE.exists()
+    # 42's session file is from another process (a pid of a previous boot).
+    _claude(42, "s1", "t1", start="5", ppid=1)
+    _hproc(42, 1, "7")
+    _hook(monkeypatch, {"session_id": "s1"})
+    assert ca._hook_claude() is None
+    _hproc(42, 1, "5")
+    assert ca._hook_claude()[0] == 42
+
+
+def test_herdr_restores_only_kept_top_level_terminals(herdr_env, monkeypatch):
+    _claude(42, "s1", "t1", ppid=40)
+    _hproc(40, 1, cmdline=b"uv\0")
+    monkeypatch.setenv("HC_TERMINAL_ID", "t1")
+    herdr_env.terms["t1"] = _term("t1", keep=False, rm=True, parent="t0", template="tpl")
+    _hook(monkeypatch, {"session_id": "s1"})
+    assert ca.main(["herdr", "record"]) == 0
+    e = _herdr_entries()["boot-b:t1"]
+    assert (e["keep"], e["rm"], e["parent"], e["template"]) == (False, True, "t0", "tpl")
+
+    for sid in ("a", "b", "c", "d"):
+        _transcript(sid)
+    _herdr_store(_entry("boot-a", "t1", "a", last_seen=OLD, keep=False),
+                 _entry("boot-a", "t2", "b", last_seen=OLD, rm=True),
+                 _entry("boot-a", "t3", "c", last_seen=OLD, parent="t0"),
+                 _entry("boot-a", "t4", "d", last_seen=OLD))
+    plan = {s["entry"]["terminal"]: (s["action"], s["reason"]) for s in ca.herdr_plan(
+        ca._boot_entries(ca.load_herdr(), "boot-a"), force_resume=False)}
+    assert plan == {"t1": ("skip", "terminal not kept"),
+                    "t2": ("skip", "terminal removed on exit"),
+                    "t3": ("skip", "worker of t0"), "t4": ("new", "terminal gone")}
+
+
+def test_herdr_reuse_needs_a_posix_shell_in_the_foreground():
+    assert ca._reusable(_term("t1", fg="zsh"), set())
+    assert ca._reusable(_term("t1", fg="-bash"), set())
+    assert not ca._reusable(_term("t1", fg="fish"), set())
+    assert not ca._reusable(_term("t1", fg="nu"), set())
+    assert not ca._reusable(_term("t1", fg=None), set())        # no foreground data
+    assert not ca._reusable(_term("t1"), {"t1"})
+
+
+def test_herdr_restore_rechecks_terminal_before_send(herdr_env, monkeypatch, capsys):
+    _transcript("s1")
+    _herdr_store(_entry("boot-a", "t1", "s1", last_seen=OLD))
+    herdr_env.terms["t1"] = _term("t1")
+    real = ca.herdr_plan
+
+    def plan_then_change(rows, **kw):
+        plan = real(rows, **kw)
+        herdr_env.terms["t1"] = _term("t1", fg="nvim")            # someone opened nvim
+        return plan
+
+    monkeypatch.setattr(ca, "herdr_plan", plan_then_change)
+    assert ca.main(["herdr", "restore", "--yes"]) == 0
+    acts = [c for c in herdr_env.calls if c[0] != "get"]
+    assert [c[0] for c in acts] == ["run"]
+    assert "terminal changed" in capsys.readouterr().out
+
+    herdr_env.calls.clear()
+    herdr_env.terms["t1"] = _term("t1", fg_pid=1)
+    monkeypatch.setattr(ca, "herdr_plan", lambda rows, **kw: (
+        p := real(rows, **kw), herdr_env.terms.update(t1=_term("t1", fg_pid=2)))[0])
+    assert ca.main(["herdr", "restore", "--yes"]) == 0          # another shell now
+    assert [c[0] for c in herdr_env.calls if c[0] != "get"] == ["run"]
+
+    herdr_env.calls.clear()
+    monkeypatch.setattr(ca, "herdr_plan", real)
+    assert ca.main(["herdr", "restore", "--yes"]) == 0
+    assert [c[0] for c in herdr_env.calls if c[0] != "get"] == ["send"]
+
+
+def test_herdr_sessions_prefers_the_foreground_claude(herdr_env):
+    _hproc(59, 1, cmdline=b"uv\0")
+    _claude(60, "fg", "t1", start="5", ppid=59)                 # in the foreground
+    _claude(61, "bg", "t1", start="9")                          # suspended, newer
+    herdr_env.terms["t1"] = _term("t1", fg="uv", fg_pid=59)
+    infos = {}
+    assert ca.herdr_sessions(infos)["t1"]["session_id"] == "fg"
+    assert set(infos) == {"t1"}
+    herdr_env.terms["t1"] = _term("t1", fg=None)
+    assert ca.herdr_sessions()["t1"]["session_id"] == "bg"
+    _claude(62, "solo", "t2")
+    herdr_env.calls.clear()
+    assert ca.herdr_sessions()["t2"]["session_id"] == "solo"
+    assert ["get", "t2", "--json"] not in herdr_env.calls       # one claude: no hc call
+
+
+def test_herdr_hooks_give_up_on_a_held_lock(herdr_env, monkeypatch):
+    import fcntl
+
+    monkeypatch.setattr(ca, "HERDR_HOOK_LOCK_SECS", 0.2)
+    _claude(42, "s1", "t1")
+    monkeypatch.setenv("HC_TERMINAL_ID", "t1")
+    _herdr_store(_entry("boot-b", "t1", "s1", last_seen=OLD))
+    lock = ca.HERDR_FILE.with_name(f"{ca.HERDR_FILE.name}.lock")
+    with open(lock, "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        t0 = time.monotonic()
+        _hook(monkeypatch, {"session_id": "s2"})
+        assert ca.main(["herdr", "record"]) == 0
+        _hook(monkeypatch, {"session_id": "s1", "reason": "logout"})
+        assert ca.main(["herdr", "end"]) == 0
+        assert time.monotonic() - t0 < 2
+    e = _herdr_entries()["boot-b:t1"]
+    assert (e["session_id"], e["state"]) == ("s1", "running")
+
+
+def test_herdr_needs_a_boot_id(herdr_env, monkeypatch, capsys):
+    monkeypatch.setattr(ca, "BOOT_ID_FILE", ca.HERDR_FILE.parent / "missing")
+    _claude(42, "s1", "t1")
+    monkeypatch.setenv("HC_TERMINAL_ID", "t1")
+    _hook(monkeypatch, {"session_id": "s1"})
+    assert ca.main(["herdr", "record"]) == 0
+    _hook(monkeypatch, {"session_id": "s1", "reason": "logout"})
+    assert ca.main(["herdr", "end"]) == 0
+    assert not ca.HERDR_FILE.exists()
+    assert ca.main(["herdr", "save"]) == 1
+    assert ca.main(["herdr", "restore", "--boot", "current"]) == 1
+    assert "cannot read the boot id" in capsys.readouterr().err

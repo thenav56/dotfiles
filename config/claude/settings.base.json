@@ -78,6 +78,16 @@
           }
         ],
         "matcher": "*"
+      },
+      {
+        "hooks": [
+          {
+            "command": "[ -n \"${HC_TERMINAL_ID:-}\" ] && command -v claude-as >/dev/null 2>&1 && claude-as herdr end >/dev/null 2>&1; exit 0",
+            "timeout": 5,
+            "type": "command"
+          }
+        ],
+        "matcher": "prompt_input_exit|logout"
       }
     ],
     "SessionStart": [
@@ -85,6 +95,11 @@
         "hooks": [
           {
             "command": "bash \"$HOME/.claude/hooks/herdr-agent-state.sh\" idle",
+            "timeout": 10,
+            "type": "command"
+          },
+          {
+            "command": "[ -n \"${HC_TERMINAL_ID:-}\" ] && command -v claude-as >/dev/null 2>&1 && claude-as herdr record >/dev/null 2>&1; exit 0",
             "timeout": 10,
             "type": "command"
           }
