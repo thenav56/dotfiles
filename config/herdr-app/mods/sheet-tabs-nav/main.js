@@ -1,8 +1,8 @@
 // Clone of the shipped sheet-tabs (main layout), for main-nav. Local changes:
 // - Questions button beside Files/Changes: toggles the question panel (mods/questions-toggle)
-//   in the active tab, lit while one is open, counts unsent questions of the tab's agents' rounds.
+//   in the active tab, lit while one is open, a badge counting unsent questions of the tab's agents' rounds.
 // - Backlog button: shows the Backlog tab (mods/backlog-open), lit while shown, with its entry
-//   count (shared "backlog.count", kept by mods/backlog).
+//   count badge as on Questions (shared "backlog.count", kept by mods/backlog).
 
 import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
@@ -207,7 +207,7 @@ export default class Tabs extends View {
     // Keep room for the active tab before giving any of it to the panels.
     // + Questions and Backlog (local), always there; Backlog wider with its count.
     const backlogCount = shared("backlog.count");
-    const countWidth = typeof backlogCount === "number" && backlogCount > 0 ? 6 + 7 * String(backlogCount).length : 0;
+    const countWidth = typeof backlogCount === "number" && backlogCount > 0 ? 6 + Math.max(16, 8 + 6 * String(backlogCount).length) : 0;
     const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0) + 104 + 86 + countWidth;
     const iconWidths = (enabled.filter(panel => panel === "files" || panel === "changes").length + 2) * 32;
     const panelLabels = tabRoom >= 110 + panelWidths;
@@ -272,10 +272,10 @@ export default class Tabs extends View {
         .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
         .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx)).child(svg(icon).size(14)).when(panelLabels, el => el.child(label));
     };
-    // Questions: toggles the question panel in this tab; while closed, a badge counts unsent questions.
+    // Questions: toggles the question panel in this tab; a badge counts unsent questions, open or not.
     const questionsButton = () => {
       const on = onSheet.some(p => p.mod === "questions");
-      const pending = on ? 0 : pendingQuestions(onSheet);
+      const pending = pendingQuestions(onSheet);
       return h_flex().id("panel-questions").h(28).px(9).gap(6).flex_none().items_center().rounded(7)
         .accessibility_label("Questions").when(!panelLabels, el => el.tooltip("Questions"))
         .text_size(12.5).when(on, el => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
@@ -287,17 +287,18 @@ export default class Tabs extends View {
           .bg(t.accent).text_color(t.accent_foreground).text_size(10).font_semibold().child(String(pending))));
     };
     // Backlog: jumps to the Backlog tab (mods/backlog-open makes it when missing); lit while it's shown.
-    // With labels, its entry count after the name; the tooltip has it either way.
+    // A badge counts its entries, shown or not (as Questions does).
     const backlogButton = () => {
       const on = onSheet.some(p => p.mod === "backlog");
-      const tip = countWidth ? `Backlog · ${backlogCount}` : "Backlog";
       return h_flex().id("panel-backlog").h(28).px(9).gap(6).flex_none().items_center().rounded(7)
-        .accessibility_label(tip).when(!panelLabels, el => el.tooltip(tip))
+        .accessibility_label("Backlog").when(!panelLabels, el => el.tooltip("Backlog"))
         .text_size(12.5).when(on, el => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
         .on_click(() => run("mod.open", { name: "backlog-open" }))
         .child(svg("mods/workspace-chrome/archive.svg").size(14)).when(panelLabels, el => el.child("Backlog"))
-        .when(panelLabels && countWidth > 0, el => el.child(div().font_medium().text_color(t.dim).child(String(backlogCount))));
+        .when(countWidth > 0, el => el.child(div().id("panel-backlog-count").tooltip(`${backlogCount} session${backlogCount === 1 ? "" : "s"} in the backlog`)
+          .flex_none().min_w(16).h(16).px(4).flex().items_center().justify_center().rounded(8)
+          .bg(t.accent).text_color(t.accent_foreground).text_size(10).font_semibold().child(String(backlogCount))));
     };
     const windowIcon = name => svg(`mods/tabs/win-${name}.svg`).size(windows && !compact ? 16 : 14);
     const captionSize = compact ? 20 : windows ? 28 : 22;
