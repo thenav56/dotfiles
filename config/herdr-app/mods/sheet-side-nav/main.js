@@ -170,7 +170,7 @@ export default class SheetSide extends View {
   agentList(t, narrow) {
     const current = sortOf();
     const sort = this.button(t, "sheet-agent-sort", current.icon, `Sort agents: ${current.label}`,
-      () => openOverlay({ mod: "sheet-side-nav", kind: "popup", width: 220, height: 180, props: { sortMenu: true } }));
+      () => openOverlay({ mod: "sheet-side-nav", kind: "popup", width: 280, height: 212, props: { sortMenu: true } }));
     const rows = this.agents.rows(t, narrow);
     const usage = narrow ? null : this.agents.usageFooter(t);
     return v_flex().size_full().min_h(0).text_size(13)

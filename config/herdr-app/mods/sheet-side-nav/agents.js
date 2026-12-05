@@ -11,7 +11,11 @@
 // - An archive button on Claude Code rows (mods/backlog-archive).
 // - NavGroup space headers lead with the space's mark (spaces.js spaceMark) or a folder
 //   icon (layout option "Space headers"); beside the mark, a leading emoji isn't repeated.
-// - Machine headers draw the machine's own icon (machine-icons.js).
+// - Machine headers draw the machine's own icon (machine-icons.js); so do pinned rows, before the agent's.
+// - Spaces without an agent as dim terminal rows (their front pane): in place in NavGroup and
+//   Grouped, a folded "No agent" section in Priority; toggled from the sort menu (shared
+//   "agents.empty", default on). Not in the agent order, counts, usage or the rail. Backlog
+//   spaces only for the current space's machine.
 
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
@@ -32,6 +36,7 @@ export const sortOf = () => SORTS.find(s => s.id === shared("agents.sort")) ?? S
 // Grouped by space in any form: no "Needs you" section, so the heading counts them.
 export const groupedBySpace = () => sortOf().id !== "priority";
 const showRecords = () => shared("agents.records") !== false;
+const showEmpty = () => shared("agents.empty") !== false;
 
 // Keep the same title rules as the shipped Agents list.
 const clean = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
@@ -149,7 +154,27 @@ export function sortMenu(t) {
     .children(SORTS.map(s => item(`sort-${s.id}`, s.icon, s.label, s.id === on, () => setShared("agents.sort", s.id))))
     .child(div().h(1).mx(8).my(4).bg(t.border))
     .child(item("show-records", "layers", "Show sub-agent records", showRecords(), () => setShared("agents.records", !showRecords()))
-      .tooltip("In-process sub-agents a program reports, e.g. Claude Code's Agent tool"));
+      .tooltip("In-process sub-agents a program reports, e.g. Claude Code's Agent tool"))
+    .child(item("show-empty", "terminal", "Show spaces without agents", showEmpty(), () => setShared("agents.empty", !showEmpty()))
+      .tooltip("A row per space no agent is in: the terminal it shows first"));
+}
+
+// Spaces no agent is in, each with the pane it shows first: the active tab's focused
+// terminal, else its first, else any of the space's terminals, else a mod pane (e.g. Backlog);
+// none, a click selects the space. A Backlog space (mods/backlog, one per machine) shows only
+// for the machine of the space you're in.
+function emptySpaces(list) {
+  const busy = new Set(list.map(a => a.space));
+  const all = panes();
+  const ps = all.filter(p => p.terminal);
+  const sp = spaces();
+  const current = sp.find(s => s.active)?.machine ?? null;
+  return sp.filter(s => !busy.has(s.id)).map(s => {
+    const tab = s.tabs.find(c => c.active) ?? s.tabs[0];
+    const inTab = ps.filter(p => p.tab === tab?.id);
+    const tabs = new Set(s.tabs.map(c => c.id));
+    return { space: s, pane: inTab.find(p => p.focused) ?? inTab[0] ?? ps.find(p => tabs.has(p.tab)) ?? all.find(p => tabs.has(p.tab)) ?? null };
+  }).filter(e => e.pane?.mod !== "backlog" || (e.space.machine ?? null) === current);
 }
 
 // The usage hover card: an account's windows with reset times, the machines its agents run
@@ -277,6 +302,7 @@ export class AgentList {
   constructor(cx, persist) {
     this.persist = persist;
     this.idleOpen = localStorage.getItem("idle.open") === "true";
+    this.emptyOpen = localStorage.getItem("empty.open") === "true";
     this.folded = new Set();
     this.pendingPins = new Map();
     this.usageBox = {};
@@ -446,12 +472,14 @@ export class AgentList {
       .on_click(() => run("pane.focus", { pane: a.pane }))
       .when(Boolean(branch), el => el.child(treeSegment(t, branch)))
       .when(Boolean(dot), el => el.child(div().size(6).rounded(3).flex_none().bg(dot)))
+      // Pinned rows sit outside their machine's group: its icon says where, before the agent's.
+      .when(a.pinned, el => el.child(div().flex_none().text_color(t.muted).child(machineGlyph(machine, 13, a.focused ? t.selected : t.chrome))))
       .when(Boolean(pic), el => el.child(div().id(`agent-icon-${a.address}`).flex_none().child(pic)
         .when(members.length > 0 && !forced, icon => icon.on_click(toggle))))
       .child(h_flex().flex_1().min_w(0).items_center().gap(5)
         .child(div().min_w(0).max_w(full && detail ? 112 : 200).truncate().text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground).child(title))
         .when(full && Boolean(detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`))))
-      .when(Boolean(machine) && !navGroup, el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
+      .when(Boolean(machine) && !navGroup && !a.pinned, el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
       .when(members.length > 0, el => el.child(h_flex().id(`helper-fold-${a.address}`).gap(2).flex_none().items_center()
         .text_size(11.5).text_color(folded ? t[helperStatus] ?? t.dim : t.dim)
         .when(!forced, btn => btn.h(18).px(3).rounded(4).cursor_pointer()
@@ -464,6 +492,34 @@ export class AgentList {
       .when(!hovered, el => el.child(div().flex_none().text_size(11.5).text_color(ageTone(t, since))
         .when(since < FRESH, el => el.font_semibold()).child(age(since))))
       .child(mark(t, this.seen(a), byPriority && !a.pinned));
+  }
+
+  // A space without an agent: its front pane's program (and a telling title), dim, no status.
+  // full (Priority): the space's name first, as agent rows there.
+  emptyRow(t, { space: s, pane: p }, { full, navGroup, branch, dot }) {
+    // A mod pane (no terminal) goes by its tab's name (its own title isn't telling); it has no program.
+    const mod = p && !p.terminal;
+    const program = mod ? s.tabs.find(c => c.id === p.tab)?.name || p.mod : p?.program?.name;
+    const live = mod ? "" : clean(p?.name || p?.title);
+    const path = /^[~/]|^[A-Za-z]:\\/.test((p?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+    const telling = live && live !== program && !path && !live.includes("@") && live.toLowerCase() !== p?.program?.key ? live : null;
+    const what = p ? program || "terminal" : "No terminal";
+    const title = full ? s.name : what;
+    const detail = full ? telling ?? (p ? what : null) : telling;
+    const here = focused()?.space === s.id;
+    const pic = (p && !mod ? appIcon(p.program, 15, t) : null) ?? svg(`mods/workspace-chrome/${mod ? "square" : "terminal"}.svg`).size(14).flex_none().text_color(t.dim);
+    return h_flex().id(`empty-${s.id}`).h(navGroup ? 26 : 30).pl(branch ? 15 : 8).pr(8).gap(7).rounded(7).flex_none().items_center()
+      .when(here, el => el.bg(t.selected)).hover(el => el.bg(t.hover)).cursor_pointer()
+      .tooltip([s.name, p ? telling ?? what : "No terminal", s.machine].filter(Boolean).join(" · "))
+      .on_click(() => (p ? run("pane.focus", { pane: p.pane }) : run("space.select", { id: s.id })))
+      .when(Boolean(branch), el => el.child(treeSegment(t, branch)))
+      .when(Boolean(dot), el => el.child(div().size(6).rounded(3).flex_none().bg(dot)))
+      .child(div().flex_none().opacity(here ? 1 : 0.6).child(pic))
+      .child(h_flex().flex_1().min_w(0).items_center().gap(5)
+        .child(div().min_w(0).max_w(detail ? 112 : 200).truncate().text_color(here ? t.foreground : t.muted).child(title))
+        .when(Boolean(detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`))))
+      .when(Boolean(s.machine) && !navGroup, el => el.child(div().text_size(10).text_color(t.dim).child(s.machine)))
+      .child(mark(t, null));
   }
 
   // pass: the NavGroup segment for the parent's branch ("│" when more agents follow, "" after the last).
@@ -693,12 +749,33 @@ export class AgentList {
       .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
       .child(mark(t, this.seen(a), true))));
 
+    // Spaces without an agent join the groups (NavGroup: their machine, a same-named space's
+    // group, else after the machine's agents; Grouped: in space order), or close the Priority list.
+    const empties = showEmpty() ? emptySpaces(list).map(e => ({ empty: e })) : [];
+    const spaceOf = item => (item.empty ? item.empty.space.id : item.agent.space);
+    const spaceNameOf = item => (item.empty ? item.empty.space.name : item.agent.space_name);
+    const machineOfItem = item => (item.empty ? item.empty.space.machine ?? null : machineOf(item.agent));
+    const nameKeyOf = item => `${machineOfItem(item) == null ? "" : `~${machineOfItem(item)}`}/${spaceNameOf(item) || ""}`;
+    let seq = rest;
+    if (empties.length && navGroup) {
+      const first = new Map();
+      rest.forEach((item, i) => { if (!first.has(nameKeyOf(item))) first.set(nameKeyOf(item), i); });
+      const alone = new Map();
+      empties.forEach((item, i) => { if (!first.has(nameKeyOf(item)) && !alone.has(nameKeyOf(item))) alone.set(nameKeyOf(item), rest.length + i); });
+      const at = item => first.get(nameKeyOf(item)) ?? alone.get(nameKeyOf(item));
+      seq = [...rest, ...empties].sort((x, y) => compareMachines(machineOfItem(x), machineOfItem(y))
+        || at(x) - at(y) || Number(Boolean(x.empty)) - Number(Boolean(y.empty)));
+    } else if (empties.length && !byPriority) {
+      const index = new Map(spaces().map((s, i) => [s.id, i]));
+      seq = [...rest, ...empties].sort((x, y) => (index.get(spaceOf(x)) ?? 1e9) - (index.get(spaceOf(y)) ?? 1e9));
+    }
+
     // A merged NavGroup group holding several spaces marks each agent with a dot per space:
     // its own color when that is free in the group, else the next free one.
     const dotColor = new Map();
     if (navGroup) {
       const idsOfName = new Map();
-      for (const { agent: a } of rest) (idsOfName.get(nameKey(a)) ?? idsOfName.set(nameKey(a), new Set()).get(nameKey(a))).add(a.space);
+      for (const item of seq) (idsOfName.get(nameKeyOf(item)) ?? idsOfName.set(nameKeyOf(item), new Set()).get(nameKeyOf(item))).add(spaceOf(item));
       const spaceColors = shared("space.colors") ?? {};
       for (const ids of idsOfName.values()) {
         if (ids.size < 2) continue;
@@ -715,10 +792,10 @@ export class AgentList {
     const shown = focused()?.agent;
     const groups = pinned.length ? [{ id: "pinned", label: "Pinned", members: pinned }] : [];
     let machineGroup = null;
-    for (const item of rest) {
-      const { agent, state } = item;
+    for (const item of seq) {
+      const { state } = item;
       if (navGroup) {
-        const m = machineOf(agent);
+        const m = machineOfItem(item);
         const id = `machine-${m ?? "local"}`;
         if (machineGroup?.id !== id) {
           machineGroup = { id, machine: true, name: m ?? null, label: m ?? "This computer", members: [], accounts: [...(acctsOn.get(m ?? "") ?? [])] };
@@ -727,16 +804,18 @@ export class AgentList {
         machineGroup.members.push(item);
       }
       const section = state ?? "idle";
-      const id = byPriority ? `status-${section}` : navGroup ? `name-${nameKey(agent)}` : `space-${agent.space}`;
+      const id = byPriority ? `status-${section}` : navGroup ? `name-${nameKeyOf(item)}` : `space-${spaceOf(item)}`;
       if (groups.at(-1)?.id === id) groups.at(-1).members.push(item);
-      else groups.push({ id, label: byPriority ? sections[section] : agent.space_name || "",
-        members: [item], state: byPriority ? section : null, nested: navGroup, space: agent.space });
+      else groups.push({ id, label: byPriority ? sections[section] : spaceNameOf(item) || "",
+        members: [item], state: byPriority ? section : null, nested: navGroup, space: spaceOf(item) });
     }
+    if (byPriority && empties.length) groups.push({ id: "status-empty", label: "No agent", members: empties, state: "empty", nested: false });
 
     const tagTone = u => {
       const live = [livePct(u.h5, u.h5r, now), livePct(u.wk, u.wkr, now)].filter(v => v != null);
       return live.length ? pctTone(t, Math.max(...live)) : t.border;
     };
+    const agentCount = members => members.filter(m => !m.empty).length;
     // A machine header (NavGroup): stronger, with a hairline above every machine but the first. Folding it hides its spaces too.
     const firstMachine = groups.find(g => g.machine);
     const machineRows = g => {
@@ -746,7 +825,7 @@ export class AgentList {
         .on_click((_e, cx) => { open ? this.folded.add(g.id) : this.folded.delete(g.id); cx.notify(); })
         .child(machineGlyph(g.name, 13, t.chrome))
         .child(div().truncate().child(g.label))
-        .child(div().font_medium().text_color(t.dim).child(String(g.members.length)))
+        .when(agentCount(g.members) > 0, el => el.child(div().font_medium().text_color(t.dim).child(String(agentCount(g.members)))))
         // The accounts its agents use, as tags: Claude before Codex, then by name.
         .children(g.accounts.map(acct => newest.get(acct)).filter(Boolean)
           .sort((x, y) => x.app.localeCompare(y.app) || x.acct.localeCompare(y.acct))
@@ -776,17 +855,20 @@ export class AgentList {
         : spaceMark(t, label, (shared("space.colors") ?? {})[g.space]);
       // The mark already shows a leading emoji: don't repeat it in the name.
       const title = indent && !folder ? nameBesideMark(label) : label;
-      const idle = state === "idle";
-      const open = idle ? this.idleOpen : !this.folded.has(id);
-      const top = members.reduce((top, { agent }) => urgency(agent.status) > urgency(top) ? agent.status : top, null);
+      // Idle and No agent (Priority) open on a click and stay as left; other groups fold.
+      const idle = state === "idle" || state === "empty";
+      const openKey = state === "empty" ? "emptyOpen" : "idleOpen";
+      const open = idle ? this[openKey] : !this.folded.has(id);
+      const top = members.reduce((top, m) => m.agent && urgency(m.agent.status) > urgency(top) ? m.agent.status : top, null);
+      const count = state === "empty" ? members.length : agentCount(members);
       const header = h_flex().id(`agent-section-${id}`).mt(indent ? 2 : 4).h(indent ? 22 : 26).px(8).gap(7).flex_none().items_center().text_size(11.5)
         .text_color(idle ? t.muted : t[state] ?? t.dim).when(Boolean(lead), el => el.child(lead)).child(div().font_medium().truncate().child(title))
-        .when(byPriority || !open, el => el.child(div().text_color(t.dim).child(String(members.length))))
+        .when((byPriority || !open) && count > 0, el => el.child(div().text_color(t.dim).child(String(count))))
         .rounded(7).hover(s => s.bg(t.hover)).cursor_pointer()
         .on_click((_e, cx) => {
           if (idle) {
-            this.idleOpen = !open;
-            if (this.persist) localStorage.setItem("idle.open", String(this.idleOpen));
+            this[openKey] = !open;
+            if (this.persist) localStorage.setItem(state === "empty" ? "empty.open" : "idle.open", String(this[openKey]));
           } else if (open) this.folded.add(id);
           else this.folded.delete(id);
           cx.notify();
@@ -795,7 +877,12 @@ export class AgentList {
         .when(!open && !byPriority && top && top !== "idle", el => el.child(mark(t, top, true)))
         .when(!open || idle, el => el.child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim)));
       const choices = helperChoices();
-      return [header, ...(open ? members.flatMap(({ agent: a }, i) => {
+      return [header, ...(open ? members.flatMap((item, i) => {
+        // Under a NavGroup space header, each row branches off the header's tree line.
+        const lastRow = i === members.length - 1;
+        if (item.empty) return [this.emptyRow(t, item.empty, { full: byPriority, navGroup,
+          branch: indent ? (lastRow ? "└" : "├") : null, dot: navGroup ? dotColor.get(item.empty.space.id) ?? null : null })];
+        const a = item.agent;
         const kids = helpers.get(a.address);
         const forced = kids.some(k => k.status === "blocked");
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
