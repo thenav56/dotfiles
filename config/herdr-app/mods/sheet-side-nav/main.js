@@ -4,7 +4,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, keys, layout, layoutOptions, openOverlay, props, run, setShared, shared, spaces, theme, updates, window } from "herdr";
+import { agents, checking, exec, keys, layout, layoutOptions, openOverlay, props, run, setShared, shared, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace, sortMenu, sortOf, usageCard } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { MachineIcons, machineGlyph } from "./machine-icons.js";
@@ -21,6 +21,16 @@ const foldedSize = () => searchHidden() ? 0 : 40;
 const spacesPx = () => findNode(layout(), "spaces")?.size?.px ?? Infinity;
 const spacesHidden = () => spacesPx() <= 44;
 const toggleSpaces = () => run("layout.resize", spacesHidden() ? { id: "spaces", weight: 1 } : { id: "spaces", px: foldedSize() });
+
+// Local (main-nav, macOS): the top row's cup keeps the Mac awake with caffeinate. It runs
+// detached (exec caps a child at 10 minutes), so it outlives the app; the button finds it
+// again by its exact command line, every 15s, so one started or killed elsewhere shows too.
+const CAFFEINATE = "caffeinate -d -i -u -s";
+const AMBER = t => t.warning ?? "#f59e0b";
+const caffeinateRunning = async () => {
+  try { return (await exec("pgrep", ["-fx", CAFFEINATE], { timeout: 5000 })).code === 0; } catch { return false; }
+};
+const setCaffeinate = on => exec("sh", ["-c", on ? `nohup ${CAFFEINATE} >/dev/null 2>&1 &` : `pkill -fx '${CAFFEINATE}'`], { timeout: 5000 });
 
 export default class SheetSide extends View {
   init(_props, cx) {
@@ -42,7 +52,29 @@ export default class SheetSide extends View {
       this.scroll = ScrollHandle.new();
     } else if (this.part === "agents") {
       this.agents = new AgentList(cx, persist);
+    } else if (this.part === "top" && persist) {
+      this.caffeinated = false;
+      const check = () => cx.spawn(async cx => {
+        const on = await caffeinateRunning();
+        if (on !== this.caffeinated && !this.caffeinating) { this.caffeinated = on; cx.notify(); }
+      });
+      check();
+      cx.timer.every(15000, () => { if (window()?.visible) check(); });
     }
+  }
+
+  toggleCaffeinate(cx) {
+    if (this.caffeinating) return;
+    const on = !this.caffeinated;
+    this.caffeinating = true;
+    this.caffeinated = on;
+    cx.notify();
+    cx.spawn(async cx => {
+      try { await setCaffeinate(on); } catch {}
+      this.caffeinated = await caffeinateRunning();
+      this.caffeinating = false;
+      cx.notify();
+    });
   }
 
   async close() {
@@ -78,6 +110,12 @@ export default class SheetSide extends View {
       .tooltip(folded ? "Show spaces" : "Hide spaces")
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(toggleSpaces)
       .child(svg("mods/sheet-side-nav/spaces-toggle.svg").size(15).flex_none());
+    const awake = this.caffeinated;
+    const cupButton = mac && this.caffeinated !== undefined ? h_flex().id("sheet-caffeinate").size(26).flex_none().items_center().justify_center().rounded(7)
+      .text_color(awake ? AMBER(t) : t.dim).hover(s => s.bg(t.hover).text_color(awake ? AMBER(t) : t.foreground)).cursor_pointer()
+      .tooltip(awake ? "Keeping the Mac awake: click to allow sleep" : "Keep the Mac awake (caffeinate)")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => this.toggleCaffeinate(cx))
+      .child(svg("mods/sheet-side-nav/caffeinate.svg").size(15).flex_none()) : null;
     if (narrow) {
       // The bottom expand button stays clear of the native title bar at any zoom.
       const rail = h_flex().size_full().justify_center();
@@ -86,8 +124,9 @@ export default class SheetSide extends View {
 
     // The window buttons take this row's left side, so the search field sits under them.
     // pt(11): the row's middle meets the tab labels' (46 - 35/2), one line across the top.
-    if (hasLights || folded || searchHidden()) return h_flex().size_full().pt(11).pr(8).gap(3).items_center().justify_end().child(spacesButton).child(toggle);
-    return h_flex().size_full().pt(11).pl(10).pr(8).gap(3).items_center().child(this.search(t, mac, width)).child(spacesButton).child(toggle);
+    if (hasLights || folded || searchHidden()) return h_flex().size_full().pt(11).pr(8).gap(3).items_center().justify_end().when(Boolean(cupButton), el => el.child(cupButton)).child(spacesButton).child(toggle);
+    return h_flex().size_full().pt(11).pl(10).pr(8).gap(3).items_center().child(this.search(t, mac, width))
+      .when(Boolean(cupButton), el => el.child(cupButton)).child(spacesButton).child(toggle);
   }
 
   // "Agents 12": the window has no status row to count them. Grouped by space, no
