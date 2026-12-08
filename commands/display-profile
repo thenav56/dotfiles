@@ -13,23 +13,27 @@ function primary_profile {
 }
 
 function set_custom_res_mode {
-    PROFILE_CODE=$(cvt -v $1 $2 60 | grep Modeline | cut -c 11- | cut -d'"' -f 1)
-    if [[ $(xrandr -d $DISPLAY | grep "$PROFILE_CODE" | wc -l) == 0 ]]; then
+    PROFILE_CODE=$(cvt -v "$1" "$2" 60 | grep Modeline | cut -c 11- | cut -d'"' -f 1)
+    if [[ $(xrandr -d "$DISPLAY" | grep -c "$PROFILE_CODE") == 0 ]]; then
         echo 'Generating new mode'
-        cvt -v $1 $2 60 | grep Modeline | cut -c 10- | xargs xrandr --newmode
+        cvt -v "$1" "$2" 60 | grep Modeline | cut -c 10- | xargs xrandr --newmode
         xrandr --addmode HDMI-1 "$PROFILE_CODE"
     fi
     xrandr \
         --output HDMI-1 \
+            --primary \
             --mode "$PROFILE_CODE" \
             --pos 0x0 \
+            --rotate normal \
+        --output HDMI-3 --off \
+        --output DP-1 --off \
         --output HDMI-2 --off \
         --output DP-2 --off
 }
 
 function remove_custom_res_mode {
-    PROFILE_CODE=$(cvt -v $1 $2 60 | grep Modeline | cut -c 11- | cut -d'"' -f 1)
-    if [[ $(xrandr -d $DISPLAY | grep "$PROFILE_CODE" | wc -l) == 0 ]]; then
+    PROFILE_CODE=$(cvt -v "$1" "$2" 60 | grep Modeline | cut -c 11- | cut -d'"' -f 1)
+    if [[ $(xrandr -d "$DISPLAY" | grep -c "$PROFILE_CODE") == 0 ]]; then
         echo 'Removing new mode'
         xrandr --delmode HDMI-1 "$PROFILE_CODE"
         xrandr --rmmode "$PROFILE_CODE"
@@ -40,6 +44,32 @@ function mac_vnc_profile {
     set_custom_res_mode 1712 1075
 }
 
+
+function ssh_fix_profile {
+    xrandr \
+        --output HDMI-1 \
+            --primary \
+            --mode 1920x1080 \
+            --pos 0x0 \
+            --rotate normal \
+        --output HDMI-3 --off \
+        --output DP-1 --off \
+        --output HDMI-2 --off \
+        --output DP-2 --off
+}
+
+function with_right_profile {
+    xrandr \
+        --output HDMI-1 \
+            --primary \
+            --mode 1920x1080 \
+            --pos 0x370 \
+            --rotate normal \
+        --output HDMI-2 \
+            --mode 1920x1080 \
+            --pos 1920x0 \
+            --rotate right
+}
 
 function all_profile {
     xrandr \
@@ -63,6 +93,9 @@ function show_usage {
     echo "Usage: $0 <Profile>"
     echo "Profiles:"
     echo "  primary"
+    echo "  mac       (single 1712x1075 landscape, for VNC)"
+    echo "  ssh-fix   (single 1920x1080 landscape, for VNC)"
+    echo "  with_right"
     echo "  all"
 }
 
@@ -72,6 +105,10 @@ case "$1" in
         primary_profile ;;
     mac)
         mac_vnc_profile ;;
+    ssh-fix)
+        ssh_fix_profile ;;
+    with_right)
+        with_right_profile ;;
     all)
         all_profile ;;
     *)

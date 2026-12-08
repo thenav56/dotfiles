@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Unlock the gnome-keyring login keyring from a terminal (e.g. over ssh).
+
+gnome-keyring only prompts via a GUI (gcr-prompter); headless/ssh sessions hang
+forever on any secret lookup (gh, git-credential-libsecret, ...). This talks to the
+running daemon's control socket -- same protocol pam_gnome_keyring uses at login --
+so no daemon restart is needed.
+
+Usage: keyring-unlock [-f|--force]   (-f: send unlock even if already unlocked)
+"""
+
+import getpass
+import os
+import socket
+import struct
+import subprocess
+import sys
+
+OP_UNLOCK = 1
+RESULTS = {0: "ok", 1: "denied (wrong password?)", 2: "failed", 3: "no daemon"}
+
+
+def control_path() -> str:
+    ctl = os.environ.get("GNOME_KEYRING_CONTROL")
+    if not ctl:
+        runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        ctl = os.path.join(runtime, "keyring")
+    return os.path.join(ctl, "control")
+
+
+def is_locked() -> bool | None:
+    """True/False from the Secret Service default collection; None if unknown."""
+    try:
+        out = subprocess.run(
+            [
+                "busctl", "--user", "get-property", "org.freedesktop.secrets",
+                "/org/freedesktop/secrets/aliases/default",
+                "org.freedesktop.Secret.Collection", "Locked",
+            ],
+            capture_output=True, text=True, timeout=5, check=True,
+        ).stdout.split()
+        return out[-1] == "true"
+    except Exception:
+        return None
+
+
+def recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("daemon closed connection")
+        buf += chunk
+    return buf
+
+
+def unlock(path: str, password: str) -> int:
+    pw = password.encode()
+    packet = struct.pack(">II", 8 + 4 + len(pw), OP_UNLOCK) + struct.pack(">I", len(pw)) + pw
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(10)
+        s.connect(path)
+        s.sendall(b"\0")  # credentials byte; daemon checks SO_PEERCRED
+        s.sendall(packet)
+        (length,) = struct.unpack(">I", recv_exact(s, 4))
+        if length != 8:
+            raise ConnectionError(f"unexpected response length {length}")
+        (result,) = struct.unpack(">I", recv_exact(s, 4))
+    return result
+
+
+def main() -> int:
+    force = any(a in ("-f", "--force") for a in sys.argv[1:])
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print(__doc__.strip())
+        return 0
+
+    if not force and is_locked() is False:
+        print("keyring already unlocked")
+        return 0
+
+    path = control_path()
+    if not os.path.exists(path):
+        print(f"control socket not found: {path}", file=sys.stderr)
+        return 1
+
+    try:
+        password = getpass.getpass("Keyring password: ")
+    except (EOFError, KeyboardInterrupt):
+        print(file=sys.stderr)
+        return 130
+
+    try:
+        result = unlock(path, password)
+    except OSError as e:
+        print(f"unlock failed: {e}", file=sys.stderr)
+        return 1
+    finally:
+        password = ""
+
+    print(f"unlock: {RESULTS.get(result, f'unknown result {result}')}")
+    if result != 0:
+        return 1
+
+    if is_locked() is True:
+        print("warning: Secret Service still reports the collection locked", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

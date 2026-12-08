@@ -37,7 +37,7 @@ local function set_clipboard()
   local use_osc52 =
     os.getenv("HERDR_ENV")
     or os.getenv("SSH_TTY")
-    or os.getenv("REX_SESSION")
+    or os.getenv("REX_BLOCK")
     or not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"))
     or (
       os.getenv("WEZTERM_EXECUTABLE")

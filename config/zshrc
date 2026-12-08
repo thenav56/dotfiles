@@ -306,6 +306,7 @@ BASE16_SHELL="$HOME/.dotfiles/base16/shell/"
     [ -s "$BASE16_SHELL/profile_helper.sh" ] && source "$BASE16_SHELL/profile_helper.sh"
 
 [ -f "$HOME/.config/op/plugins.sh" ] && source "$HOME/.config/op/plugins.sh"
+[ -f /opt/miniconda3/etc/profile.d/conda.sh ] && source /opt/miniconda3/etc/profile.d/conda.sh
 
 # Include sensitive/overwrite configs/env
 # export DAILY_JOURNAL_DIR="$HOME/<path>/journals"
