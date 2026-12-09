@@ -250,6 +250,7 @@ ALLOW_LIST = [
     "CLAUDE.md",            # global memory…
     "CLAUDE.local.md",      # …and its @imports
     "RTK.md",
+    "rules",                # user path rules (paths: frontmatter)
 ]
 
 # Work/history state we want UNIFIED across accounts: conversation history,
