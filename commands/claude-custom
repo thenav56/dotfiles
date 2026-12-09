@@ -5,6 +5,11 @@
 # wrapper regenerates it from settings.base.json + settings.local.json +
 # settings.host.json, then launches the real claude binary. Aliased as
 # `claude` in config/zshrc.
+#
+# CLAUDE_CUSTOM_THEME, when set and non-empty, selects the theme for this
+# session: it is passed as `--settings '{"theme":"<value>"}'` ahead of the
+# caller's arguments. Values outside [A-Za-z0-9:._-] are ignored with a
+# warning.
 set -euo pipefail
 
 # Resolve our own path through any symlinks so the sibling generator is found
@@ -37,4 +42,14 @@ if [ -z "$real_claude" ]; then
   echo "⛔ claude-custom: error: no 'claude' binary found on PATH" >&2
   exit 127
 fi
-exec "$real_claude" "$@"
+theme_args=()
+if [ -n "${CLAUDE_CUSTOM_THEME:-}" ]; then
+  theme_re='^[A-Za-z0-9:._-]+$'
+  if [[ $CLAUDE_CUSTOM_THEME =~ $theme_re ]]; then
+    theme_args=(--settings "{\"theme\":\"$CLAUDE_CUSTOM_THEME\"}")
+  else
+    echo "⛔ claude-custom: warning: ignoring invalid CLAUDE_CUSTOM_THEME (allowed: A-Z a-z 0-9 : . _ -)" >&2
+  fi
+fi
+
+exec "$real_claude" ${theme_args[@]+"${theme_args[@]}"} "$@"
