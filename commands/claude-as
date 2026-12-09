@@ -24,6 +24,9 @@ points at `claude-as login <email>`.
 
 Data dir: $CLAUDE_AS_HOME, else the ~/.config/claude-as/home symlink. It holds
 `accounts/<email>/` and `config.yaml` (`users:`, optional `orchestrate_pool:`).
+Several people can share one data dir (and its logged-in accounts) while each
+keeps their own `default`: $CLAUDE_AS_DEFAULT_LINK names the default symlink
+in `accounts/` (see below).
 
 Usage:
   claude-as                       pick an account, launch
@@ -191,6 +194,15 @@ without a restart (background shells keep running). set-default links shared
 state into every account dir, holds the current target's OAuth refresh lock
 while flipping, and prints how many running sessions use `default`.
 
+CLAUDE_AS_DEFAULT_LINK (optional): file name of that symlink in `accounts/`,
+`default` when unset or empty. It must be `default` followed by letters,
+digits, `.`, `_` or `-` (e.g. `default-alice`), so it never names an account
+dir; any other value is an error for every command that uses the default
+link. The selector word stays `default` (`claude-as default`, the launcher
+recorded for a session), so a session launched via `default` resumes through
+the link of the shell that resumes it. Code that walks `accounts/` skips
+symlinks, so other people's `default*` links never count as accounts.
+
 macOS: claude keeps tokens in the login Keychain, keyed by a hash of the
 CLAUDE_CONFIG_DIR string, so `default` has its own Keychain item.
 set-default (and every launch while `default` points at the account) copies
@@ -291,12 +303,18 @@ SKIP_LIST = {
     "settings.json", "settings.json.bak", "stats-cache.json", "telemetry",
 }
 
-# `accounts/default` is a symlink to one account dir (relative target = the
-# folder-email). Sessions launched via `claude-as default` get the symlink path
-# itself as CLAUDE_CONFIG_DIR; claude reads `<dir>/.credentials.json` and
-# `.claude.json` through that path on every request, so `set-default` moves
-# running sessions to another account without a restart.
+# `accounts/<link>` is a symlink to one account dir (relative target = the
+# folder-email); <link> is $CLAUDE_AS_DEFAULT_LINK, else `default`. Sessions
+# launched via `claude-as default` get the symlink path itself as
+# CLAUDE_CONFIG_DIR; claude reads `<dir>/.credentials.json` and `.claude.json`
+# through that path on every request, so `set-default` moves running sessions
+# to another account without a restart. DEFAULT_NAME is the selector word and
+# the launcher account recorded for such sessions, whatever <link> is.
 DEFAULT_NAME = "default"
+DEFAULT_LINK_ENV = "CLAUDE_AS_DEFAULT_LINK"
+# Valid default link names. They start with `default` and hold no `@` or `/`,
+# so they never name an account dir (folder-emails contain `@`).
+DEFAULT_LINK_RE = re.compile(r"default[A-Za-z0-9._-]*")
 
 # Claude's OAuth refresh lock: a mkdir-style lock (proper-lockfile semantics)
 # in the config dir. The holder touches its mtime every 5s; older than 60s =
@@ -856,16 +874,35 @@ def launch(email: str, passthrough: list[str], config_dir: Path | None = None) -
 # --- default account --------------------------------------------------------
 
 class DefaultError(Exception):
-    """`accounts/default` is in a state set-default must not touch."""
+    """The default link is in a state set-default must not touch."""
 
 
 class LockTimeout(Exception):
     """Claude's OAuth refresh lock stayed held past the timeout."""
 
 
+def default_link_name() -> str:
+    """File name of the default symlink in `accounts/`: $CLAUDE_AS_DEFAULT_LINK,
+    else `default`. Exits when the name does not match DEFAULT_LINK_RE."""
+    name = os.environ.get(DEFAULT_LINK_ENV) or DEFAULT_NAME
+    if not DEFAULT_LINK_RE.fullmatch(name):
+        raise SystemExit(
+            f"claude-as: invalid ${DEFAULT_LINK_ENV} {name!r}: it must be "
+            f"`default` followed by letters, digits, `.`, `_` or `-` "
+            f"(e.g. default-alice), or unset")
+    return name
+
+
+def _default_link_note() -> str:
+    """` (accounts/<link>)` when the default link is not `default`, else ``."""
+    name = default_link_name()
+    return "" if name == DEFAULT_NAME else f" (accounts/{name})"
+
+
 def default_link(accounts_dir: Path | None = None) -> Path:
-    """Path of the `default` symlink (never resolved)."""
-    return (accounts_dir or accounts_root()) / DEFAULT_NAME
+    """Path of the default symlink, `accounts/<default_link_name()>` (never
+    resolved)."""
+    return (accounts_dir or accounts_root()) / default_link_name()
 
 
 def current_default(accounts_dir: Path | None = None) -> str | None:
@@ -885,7 +922,7 @@ def current_default(accounts_dir: Path | None = None) -> str | None:
 def flip_default(email: str, accounts_dir: Path | None = None) -> None:
     """Atomically point `default` at `email` (relative target).
 
-    Builds `default.tmp-<pid>` then renames it over `default` (`ln -sfn` +
+    Builds `<link>.tmp-<pid>` then renames it over `<link>` (`ln -sfn` +
     `mv -T`), so readers see either the old or the new target, never a gap.
     Refuses to replace a real file/dir.
     """
@@ -896,7 +933,7 @@ def flip_default(email: str, accounts_dir: Path | None = None) -> None:
                            f"move it aside by hand")
     if not (accounts_dir / email).is_dir():
         raise DefaultError(f"account dir missing: {accounts_dir / email}")
-    tmp = accounts_dir / f"{DEFAULT_NAME}.tmp-{os.getpid()}"
+    tmp = accounts_dir / f"{link.name}.tmp-{os.getpid()}"
     if tmp.is_symlink():
         tmp.unlink()
     os.symlink(email, tmp)
@@ -948,8 +985,15 @@ def oauth_refresh_lock(cfg: Path, *, timeout: float = OAUTH_LOCK_TIMEOUT_SECS,
 
 # macOS: which account's tokens the `default` Keychain item holds (one email),
 # so set-default can save a refresh made through `default` back to that
-# account before overwriting the item.
+# account before overwriting the item. Each default link has its own Keychain
+# item and so its own marker: `.<link>-keychain-owner` (DEFAULT_OWNER_FILE for
+# `default`).
 DEFAULT_OWNER_FILE = ".default-keychain-owner"
+
+
+def default_owner_file() -> str:
+    """Name of the owner marker of the current default link's Keychain item."""
+    return f".{default_link_name()}-keychain-owner"
 
 
 def sync_default_keychain(target: str | None) -> None:
@@ -966,7 +1010,7 @@ def sync_default_keychain(target: str | None) -> None:
     """
     root = accounts_root()
     dflt = default_link(root)
-    marker = as_home() / DEFAULT_OWNER_FILE
+    marker = as_home() / default_owner_file()
     try:
         owner = marker.read_text().strip() or None
     except OSError:
@@ -1179,6 +1223,7 @@ def cmd_get_default() -> int:
 
 def cmd_set_default(selector: str) -> int:
     """Point `default` at another account; running default sessions follow."""
+    default_link_name()  # exits on an invalid $CLAUDE_AS_DEFAULT_LINK
     if selector == DEFAULT_NAME:
         console.print(f"[red]{DEFAULT_NAME!r} is not an account[/red] — pass an "
                       f"email, label, or substring")
@@ -3145,7 +3190,10 @@ def _launcher_from(val: str | None) -> dict:
         parent = os.path.dirname(norm)
         if (os.path.normpath(str(root)) == parent
                 or os.path.realpath(parent) == os.path.realpath(root)):
-            return {"kind": "as", "account": os.path.basename(norm)}
+            name = os.path.basename(norm)
+            if DEFAULT_LINK_RE.fullmatch(name):
+                name = DEFAULT_NAME  # any person's default link
+            return {"kind": "as", "account": name}
     return {"kind": "config_dir", "config_dir": val}
 
 
@@ -5852,18 +5900,18 @@ def main(argv: list[str]) -> int:
 
 
 def launch_default(passthrough: list[str]) -> int:
-    """Launch with CLAUDE_CONFIG_DIR = the unresolved `default` symlink path."""
+    """Launch with CLAUDE_CONFIG_DIR = the unresolved default symlink path."""
     try:
         email = current_default()
     except DefaultError as exc:
         console.print(f"[red]error:[/red] {exc}")
         return 1
     if email is None:
-        console.print(f"[red]no default account set[/red] — run "
+        console.print(f"[red]no default account set[/red]{_default_link_note()} — run "
                       f"[bold]claude-as set-default <selector>[/bold] first")
         return 1
     if not (accounts_root() / email).is_dir():
-        console.print(f"[red]default points at a missing dir:[/red] "
+        console.print(f"[red]default{_default_link_note()} points at a missing dir:[/red] "
                       f"{accounts_root() / email} — run [bold]claude-as set-default[/bold]")
         return 1
     launch(email, passthrough, config_dir=default_link())  # execs; does not return

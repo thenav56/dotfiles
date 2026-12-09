@@ -25,6 +25,7 @@ def as_home(tmp_path, monkeypatch):
     paths (fake /proc, .credentials.json, systemd) whatever the host; the
     macOS tests at the end opt in with the `mac` fixture."""
     monkeypatch.setenv("CLAUDE_AS_HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_AS_DEFAULT_LINK", raising=False)
     monkeypatch.setattr(ca, "IS_MAC", False)
     return tmp_path
 
@@ -235,6 +236,134 @@ def test_set_default_noop_and_rejections(set_default_env, capsys):
     capsys.readouterr()
     assert ca.cmd_set_default("A") == 0
     assert "already default" in capsys.readouterr().out
+
+
+# --- CLAUDE_AS_DEFAULT_LINK (per-person default link) -----------------------
+
+def test_default_link_env_unset_or_empty_uses_default(accounts, monkeypatch):
+    assert ca.default_link() == accounts / "default"
+    monkeypatch.setenv("CLAUDE_AS_DEFAULT_LINK", "")
+    assert ca.default_link() == accounts / "default"
+    assert ca.default_owner_file() == ca.DEFAULT_OWNER_FILE
+
+
+def test_default_link_env_set_moves_set_and_get_default(set_default_env, monkeypatch,
+                                                         capsys):
+    accounts = set_default_env
+    monkeypatch.setenv("CLAUDE_AS_DEFAULT_LINK", "default-alice")
+    assert ca.default_link() == accounts / "default-alice"
+    assert ca.cmd_set_default("A") == 0
+    assert os.readlink(accounts / "default-alice") == "a@x.org"
+    assert not (accounts / "default").is_symlink()
+    capsys.readouterr()
+    assert ca.cmd_get_default() == 0
+    assert "a@x.org" in capsys.readouterr().out
+    # No tmp link left behind.
+    assert sorted(p.name for p in accounts.iterdir()) == \
+        ["a@x.org", "b@x.org", "default-alice"]
+
+
+def test_default_link_env_flip_tmp_name(accounts, monkeypatch):
+    monkeypatch.setenv("CLAUDE_AS_DEFAULT_LINK", "default-alice")
+    calls = []
+    real_replace = os.replace
+
+    def spy(src, dst):
+        calls.append((Path(src).name, Path(dst).name))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(ca.os, "replace", spy)
+    ca.flip_default("a@x.org")
+    assert calls == [(f"default-alice.tmp-{os.getpid()}", "default-alice")]
+
+
+def test_default_link_env_launch_default_uses_link(accounts, monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_AS_DEFAULT_LINK", "default-alice")
+    seen = {}
+    monkeypatch.setattr(ca, "launch",
+                        lambda email, args, config_dir=None: seen.update(
+                            email=email, args=args, config_dir=config_dir))
+    assert ca.launch_default(["--x"]) == 1
+    out = capsys.readouterr().out
+    assert "no default account set (accounts/default-alice)" in out
+    assert "claude-as set-default" in out
+    assert seen == {}
+    ca.flip_default("b@x.org")
+    assert ca.launch_default(["--x"]) == 0
+    assert seen == {"email": "b@x.org", "args": ["--x"],
+                    "config_dir": accounts / "default-alice"}
+
+
+def test_default_link_missing_message_unchanged_when_unset(accounts, capsys):
+    assert ca.launch_default([]) == 1
+    out = capsys.readouterr().out
+    assert "no default account set — run" in out
+    assert "accounts/" not in out
+
+
+def test_default_links_of_two_people_coexist(set_default_env, monkeypatch):
+    accounts = set_default_env
+    monkeypatch.setenv("CLAUDE_AS_DEFAULT_LINK", "default-alice")
+    assert ca.cmd_set_default("A") == 0
+    monkeypatch.setenv("CLAUDE_AS_DEFAULT_LINK", "default.bob")
+    assert ca.current_default() is None
+    assert ca.cmd_set_default("B") == 0
+    assert ca.current_default() == "b@x.org"
+    monkeypatch.setenv("CLAUDE_AS_DEFAULT_LINK", "default-alice")
+    assert ca.current_default() == "a@x.org"
+    monkeypatch.delenv("CLAUDE_AS_DEFAULT_LINK")
+    assert ca.current_default() is None
+    assert os.readlink(accounts / "default-alice") == "a@x.org"
+    assert os.readlink(accounts / "default.bob") == "b@x.org"
+
+
+@pytest.mark.parametrize("bad", ["alice", "default/../x", "xdefault", "default@x.org",
+                                 "default alice", "Default", "default\n"])
+def test_default_link_env_invalid_rejected(accounts, monkeypatch, capsys, bad):
+    _write_config([("a@x.org", "A")])
+    monkeypatch.setenv("CLAUDE_AS_DEFAULT_LINK", bad)
+    for call in (ca.default_link, lambda: ca.main(["get-default"]),
+                 lambda: ca.main(["default"]), lambda: ca.main(["set-default", "A"])):
+        with pytest.raises(SystemExit) as exc:
+            call()
+        assert "invalid $CLAUDE_AS_DEFAULT_LINK" in str(exc.value.code)
+    assert not any(p.is_symlink() for p in accounts.iterdir())
+
+
+def test_other_default_links_ignored_by_account_listing(accounts, monkeypatch, capsys):
+    _write_config([("a@x.org", "A"), ("b@x.org", None)])
+    monkeypatch.setenv("CLAUDE_AS_DEFAULT_LINK", "default-alice")
+    ca.flip_default("a@x.org")
+    os.symlink("b@x.org", accounts / "default-bob")
+    os.symlink("b@x.org", accounts / "default")
+    (accounts / "a@x.org" / ".claude.json").write_text(json.dumps(
+        {"projects": {"/p/a": {"hasTrustDialogAccepted": True}}}))
+    (accounts / "b@x.org" / ".claude.json").write_text(json.dumps(
+        {"projects": {"/p/b": {"hasTrustDialogAccepted": True}}}))
+    (accounts / "b@x.org" / "file-history").mkdir()
+    assert ca.cmd_accounts(as_json=True) == 0
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)
+    assert [r["email"] for r in out["accounts"]] == ["a@x.org", "b@x.org"]
+    assert [r["default"] for r in out["accounts"]] == [True, False]
+    assert "warning" not in captured.err
+    # Walks of accounts/ see each account once, never a default* link.
+    assert ca.trusted_paths(accounts / "a@x.org") == {"/p/b"}
+    assert [a for a, _ in ca._file_history_dirs()] == ["b@x.org"]
+
+
+def test_launcher_from_any_default_link_is_default(accounts, monkeypatch):
+    monkeypatch.setenv("CLAUDE_AS_DEFAULT_LINK", "default-alice")
+    for name in ("default", "default-alice", "default-bob"):
+        assert ca._launcher_from(str(accounts / name)) == \
+            {"kind": "as", "account": "default"}
+    assert ca._launcher_from(str(accounts / "a@x.org")) == \
+        {"kind": "as", "account": "a@x.org"}
+
+
+def test_mac_default_owner_file_per_link(monkeypatch):
+    monkeypatch.setenv("CLAUDE_AS_DEFAULT_LINK", "default-alice")
+    assert ca.default_owner_file() == ".default-alice-keychain-owner"
 
 
 # --- session search ---------------------------------------------------------
