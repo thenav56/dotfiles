@@ -43,7 +43,11 @@ The round also records the agent's Claude session ($CLAUDE_CODE_SESSION_ID),
 config dir ($CLAUDE_CONFIG_DIR) and folder, so the panel's Discuss button can
 fork it (claude --resume --fork-session) into a side window on the same account.
 
-Exit codes: 0 posted, 1 bad input or hc failed, 2 not inside a herdr terminal.
+Set HERDR_ASK_DISABLE (any non-empty value) for a person whose Herdr.app has
+no question panel: every call then exits 3, so the agent asks in chat.
+
+Exit codes: 0 posted, 1 bad input or hc failed, 2 not inside a herdr terminal,
+3 the panel is off (HERDR_ASK_DISABLE).
 """
 
 from __future__ import annotations
@@ -148,6 +152,10 @@ def main() -> int:
     if args and args[0] in ("-h", "--help"):
         print(__doc__)
         return 0
+
+    if os.environ.get("HERDR_ASK_DISABLE"):
+        die("the question panel is off here (HERDR_ASK_DISABLE is set): "
+            "ask the questions in chat instead", 3)
 
     terminal = os.environ.get("HC_TERMINAL_ID")
     if not terminal:
