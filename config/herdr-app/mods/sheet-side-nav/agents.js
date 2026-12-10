@@ -16,6 +16,8 @@
 //   Grouped, a folded "No agent" section in Priority; toggled from the sort menu (shared
 //   "agents.empty", default on). Not in the agent order, counts, usage or the rail. Backlog
 //   spaces left out (the top bar's Backlog button goes there).
+// - You-are-here on headers: when no visible row shows where focus is (a pane without an agent,
+//   a folded space or machine), the nearest visible header holding it is drawn selected.
 
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
@@ -814,12 +816,18 @@ export class AgentList {
       return live.length ? pctTone(t, Math.max(...live)) : t.border;
     };
     const agentCount = members => members.filter(m => !m.empty).length;
+    // Where focus is: its agent's row, else its space's empty row. A header stands in when that row is hidden or missing.
+    const hereSpace = focused()?.space ?? null;
+    const isHere = item => (item.empty ? item.empty.space.id === hereSpace : Boolean(item.agent.focused));
+    const holdsSpace = members => hereSpace != null && members.some(m => spaceOf(m) === hereSpace);
     // A machine header (NavGroup): stronger, with a hairline above every machine but the first. Folding it hides its spaces too.
     const firstMachine = groups.find(g => g.machine);
     const machineRows = g => {
       const open = !this.folded.has(g.id);
+      const here = !open && holdsSpace(g.members);
       const header = h_flex().id(`agent-section-${g.id}`).mt(6).h(24).px(8).gap(7).flex_none().items_center()
-        .text_size(11.5).font_semibold().text_color(t.muted).rounded(7).hover(s => s.bg(t.hover)).cursor_pointer()
+        .text_size(11.5).font_semibold().text_color(here ? t.foreground : t.muted).rounded(7)
+        .when(here, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
         .on_click((_e, cx) => { open ? this.folded.add(g.id) : this.folded.delete(g.id); cx.notify(); })
         .child(machineGlyph(g.name, 13, t.chrome))
         .child(div().truncate().child(g.label))
@@ -859,10 +867,13 @@ export class AgentList {
       const open = idle ? this[openKey] : !this.folded.has(id);
       const top = members.reduce((top, m) => m.agent && urgency(m.agent.status) > urgency(top) ? m.agent.status : top, null);
       const count = state === "empty" ? members.length : agentCount(members);
+      // Its row is folded away, or (a space group) focus is in a pane of it without an agent row.
+      const here = (!open && members.some(isHere))
+        || (!byPriority && id !== "pinned" && holdsSpace(members) && !members.some(isHere));
       const header = h_flex().id(`agent-section-${id}`).mt(indent ? 2 : 4).h(indent ? 22 : 26).px(8).gap(7).flex_none().items_center().text_size(11.5)
         .text_color(idle ? t.muted : t[state] ?? t.dim).when(Boolean(lead), el => el.child(lead)).child(div().font_medium().truncate().child(title))
         .when((byPriority || !open) && count > 0, el => el.child(div().text_color(t.dim).child(String(count))))
-        .rounded(7).hover(s => s.bg(t.hover)).cursor_pointer()
+        .rounded(7).when(here, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
         .on_click((_e, cx) => {
           if (idle) {
             this[openKey] = !open;

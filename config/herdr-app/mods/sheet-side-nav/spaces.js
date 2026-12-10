@@ -9,6 +9,7 @@
 // - Machines ordered by machine-order.json (compareMachines), not by name.
 // - Exports place() (for menus.js), spaceMark() and nameBesideMark() (for agents.js).
 // - The space menu opens as this mod ("sheet-side-nav"), not "sheet-side".
+// - A folded machine header holding the active space is drawn selected (you are there).
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -462,11 +463,13 @@ export class SpaceList {
       const rebuilt = this.rebuilt(machine) || !!repair;
       const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
       const folded = this.folded.has(m);
+      const here = folded && mine.some(r => r.w.active);
       const icon = machineGlyph(m, 13, t.chrome);
       // The connection dot: bottom-right, or top-right when a VM badge has that corner.
       const badge = div().absolute().right(-3).map(el => machineIcon(m).vm ? el.top(-2) : el.bottom(-2)).size(6).rounded(3).border_1().border_color(t.chrome).bg(connected ? t.ansi2 : t.dim);
       const head = h_flex().id(`machine-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().text_size(11).text_color(t.dim)
         .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${m} needs a login: run ${login}. Click for Copy.` : m ? `${m} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : "This computer"))
+        .when(here, el => el.rounded(6).bg(t.selected).text_color(t.foreground))
         .cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => {
           if (collapsed && login) { run("app.settings", { section: "machines" }); return; }
