@@ -4,5 +4,7 @@
 *.swp
 values.local.yaml
 TODO.local.md
+PR.local.md
+docker-compose.local.yml
 
 **/.claude/.cc-writes/
