@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""ccstatusline-recolor - colors the ccstatusline layout with each palette in PALETTES.
+
+config/ccstatusline.json is the widget layout without colors (ccstatusline's default
+config, edited with its TUI). This script writes it once per palette, every widget
+colored, to config/ccstatusline-themes/<palette>.json (git-ignored), then touches
+.generated there. commands/claude-statusline picks the file from
+CLAUDE_STATUSLINE_DARK_THEME or CLAUDE_STATUSLINE_LIGHT_THEME, and runs this script when
+.generated is missing or older than config/ccstatusline.json, such as after a layout edit
+in the TUI.
+"""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
+LAYOUT_FILE = CONFIG_DIR / "ccstatusline.json"
+THEMES_DIR = CONFIG_DIR / "ccstatusline-themes"
+STAMP = THEMES_DIR / ".generated"
+
+# Widget type -> role. custom-text takes the role of its neighboring widget.
+ROLES = {
+    "separator": "muted",
+    "thinking-effort": "purple",
+    "model": "blue",
+    "context-percentage": "green",
+    "context-length": "green",
+    "session-usage": "yellow",
+    "reset-timer": "yellow",
+    "weekly-usage": "orange",
+    "weekly-reset-timer": "orange",
+    "session-cost": "teal",
+    "claude-account-email": "subtle",
+    "tokens-input": "cyan",
+    "tokens-output": "purple",
+    "tokens-cached": "subtle",
+    "tokens-total": "fg",
+    "current-working-dir": "blue",
+    "git-origin-repo": "purple",
+    "git-branch": "green",
+    "git-changes": "yellow",
+}
+
+PALETTES = {
+    "tokyo-night": {
+        "muted": "565F89",
+        "subtle": "9AA5CE",
+        "fg": "C0CAF5",
+        "blue": "7AA2F7",
+        "cyan": "7DCFFF",
+        "teal": "73DACA",
+        "green": "9ECE6A",
+        "yellow": "E0AF68",
+        "orange": "FF9E64",
+        "purple": "BB9AF7",
+    },
+    "tokyo-night-day": {
+        "muted": "8990B3",
+        "subtle": "6172B0",
+        "fg": "3760BF",
+        "blue": "2E7DE9",
+        "cyan": "007197",
+        "teal": "118C74",
+        "green": "587539",
+        "yellow": "8C6C3E",
+        "orange": "B15C00",
+        "purple": "9854F1",
+    },
+    "atom-one-dark": {
+        "muted": "5C6370",
+        "subtle": "828997",
+        "fg": "ABB2BF",
+        "blue": "61AFEF",
+        "cyan": "56B6C2",
+        "teal": "56B6C2",
+        "green": "98C379",
+        "yellow": "E5C07B",
+        "orange": "D19A66",
+        "purple": "C678DD",
+    },
+    # ANSI colors of herdr-app's "Atom One Dark" theme, read from the terminal
+    "herdr-atom-one-dark": {
+        "muted": "666666",
+        "subtle": "C5C8C6",
+        "fg": "EAEAEA",
+        "blue": "81A2BE",
+        "cyan": "8ABEB7",
+        "teal": "70C0B1",
+        "green": "B5BD68",
+        "yellow": "F0C674",
+        "orange": "CC6666",
+        "purple": "B294BB",
+    },
+    # herdr-app's "Paper" theme: blue, red, green, yellow, purple and fg from its theme
+    # preview; muted, subtle and cyan/teal are picked to sit with them on white
+    "herdr-paper": {
+        "muted": "8C8E91",
+        "subtle": "5C6066",
+        "fg": "25272C",
+        "blue": "1F62D0",
+        "cyan": "1B7C83",
+        "teal": "1B7C83",
+        "green": "1A7F37",
+        "yellow": "8F5D00",
+        "orange": "C62A2A",
+        "purple": "7A45C8",
+    },
+}
+
+SKIP = {"flex-separator"}
+
+
+def role_of(line, i):
+    widget = line[i]
+    if widget["type"] != "custom-text":
+        return ROLES.get(widget["type"])
+    # Text after a widget (" (", ")") follows it; a leading prefix ("👤 ") follows the next one.
+    for j in [*range(i - 1, -1, -1), *range(i + 1, len(line))]:
+        if line[j]["type"] not in ("custom-text", *SKIP):
+            return ROLES.get(line[j]["type"])
+    return "fg"
+
+
+def recolor(settings, palette):
+    missing = set()
+    for line in settings["lines"]:
+        for i, widget in enumerate(line):
+            if widget["type"] in SKIP:
+                continue
+            role = role_of(line, i)
+            if role is None:
+                missing.add(widget["type"])
+                continue
+            widget["color"] = "hex:" + palette[role]
+    if missing:
+        sys.exit(f"ccstatusline-recolor: add these widget types to ROLES: {', '.join(sorted(missing))}")
+    settings["colorLevel"] = 3
+    return settings
+
+
+def write(path, settings):
+    """Replaces path atomically; several status lines may regenerate at once."""
+    text = json.dumps(settings, indent=2, ensure_ascii=False)
+    if path.exists() and path.read_text() == text:
+        return
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
+def main():
+    layout = LAYOUT_FILE.read_text()
+    THEMES_DIR.mkdir(exist_ok=True)
+    for name, palette in PALETTES.items():
+        write(THEMES_DIR / f"{name}.json", recolor(json.loads(layout), palette))
+    STAMP.touch()
+    print(f"wrote {THEMES_DIR.name}/: {', '.join(PALETTES)}")
+
+
+if __name__ == "__main__":
+    main()

@@ -13,4 +13,34 @@ if command -v python3 >/dev/null 2>&1; then
   printf '%s' "$input" | python3 "$(dirname "$0")/agent-usage-publish" claude >/dev/null 2>&1 &
 fi
 
-printf '%s' "$input" | exec npx -y ccstatusline@latest
+# Colors follow the Claude theme base (base16/shell-hooks/claude.sh writes it):
+# CLAUDE_STATUSLINE_LIGHT_THEME (default herdr-paper) when light,
+# CLAUDE_STATUSLINE_DARK_THEME (default herdr-atom-one-dark) otherwise. A palette is a
+# config in config/ccstatusline-themes/ that commands/ccstatusline-recolor generates from
+# the layout in config/ccstatusline.json; a palette with no file falls back to the default
+# for that base. With no palette file at all, ccstatusline reads its default config,
+# ~/.config/ccstatusline/settings.json -> config/ccstatusline.json, the layout without colors.
+theme_file="${CLAUDE_AUTO_DUAL_THEME_FILE:-$HOME/.claude/themes/auto-dual.json}"
+themes_dir="$(dirname "$0")/../config/ccstatusline-themes"
+
+# The palette files are git-ignored: generate them when missing, or after a layout edit
+# leaves config/ccstatusline.json newer than the last generation.
+stamp="$themes_dir/.generated"
+if { [ ! -f "$stamp" ] || [ "$themes_dir/../ccstatusline.json" -nt "$stamp" ]; } &&
+  command -v python3 >/dev/null 2>&1; then
+  "$(dirname "$0")/ccstatusline-recolor" >/dev/null 2>&1
+fi
+
+if grep -q '"base": *"light"' "$theme_file" 2>/dev/null; then
+  palette_config="$themes_dir/${CLAUDE_STATUSLINE_LIGHT_THEME:-herdr-paper}.json"
+  [ -f "$palette_config" ] || palette_config="$themes_dir/herdr-paper.json"
+else
+  palette_config="$themes_dir/${CLAUDE_STATUSLINE_DARK_THEME:-herdr-atom-one-dark}.json"
+  [ -f "$palette_config" ] || palette_config="$themes_dir/herdr-atom-one-dark.json"
+fi
+set --
+if [ -f "$palette_config" ]; then
+  set -- --config "$palette_config"
+fi
+
+printf '%s' "$input" | exec npx -y ccstatusline@latest "$@"
