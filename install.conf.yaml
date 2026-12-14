@@ -91,6 +91,8 @@
       path: config/claude
     ~/.local/bin/claude-as:
       path: commands/claude-as
+    ~/.local/bin/codex-as:
+      path: commands/codex-as
     ~/.config/ccstatusline/settings.json:
       path: config/ccstatusline.json
     # Codex: hooks only; the rest of ~/.codex is app-written.
