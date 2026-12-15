@@ -17,6 +17,9 @@
 //   "agents.empty", default on). Not in the agent order, counts, usage or the rail. Backlog
 //   spaces left out (the top bar's Backlog button goes there).
 // - 💬 after an agent's title while its question round (mods/questions) has unsent questions.
+// - Other machines' dotfiles behind/ahead of upstream as an amber tag on their machine headers
+//   (dotfiles-sync.js), when the sort menu's "Check dotfiles on other machines" is on (shared
+//   "dotfiles.remote", default off); hovering opens the details card, a click pins it.
 // - You-are-here on headers: when no visible row shows where focus is (a pane without an agent,
 //   a folded space or machine), the nearest visible header holding it is drawn selected.
 
@@ -25,6 +28,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, hc, run, shared, setShared, setAgentOrder, window, layoutOptions, openOverlay, closeOverlay, props } from "herdr";
 import { markFill, nameBesideMark, spaceMark } from "./spaces.js";
 import { compareMachines, machineGlyph } from "./machine-icons.js";
+import { SyncCardHost, outOfSync, remoteEnabled, syncLabel, syncOf } from "./dotfiles-sync.js";
 
 // Questions not yet sent in a terminal's live round; same rule as sheet-tabs-nav's Questions badge.
 function pendingQuestions(term, store) {
@@ -170,7 +174,9 @@ export function sortMenu(t) {
     .child(item("show-records", "layers", "Show sub-agent records", showRecords(), () => setShared("agents.records", !showRecords()))
       .tooltip("In-process sub-agents a program reports, e.g. Claude Code's Agent tool"))
     .child(item("show-empty", "terminal", "Show spaces without agents", showEmpty(), () => setShared("agents.empty", !showEmpty()))
-      .tooltip("A row per space no agent is in: the terminal it shows first"));
+      .tooltip("A row per space no agent is in: the terminal it shows first"))
+    .child(item("dotfiles-remote", "git-compare", "Check dotfiles on other machines", remoteEnabled(), () => setShared("dotfiles.remote", !remoteEnabled()))
+      .tooltip("Daily fetch; machine headers show commits to pull/push (NavGroup)"));
 }
 
 // Spaces no agent is in, each with the pane it shows first: the active tab's focused
@@ -840,6 +846,7 @@ export class AgentList {
     const machineRows = g => {
       const open = !this.folded.has(g.id);
       const here = !open && holdsSpace(g.members);
+      const sync = g.name && remoteEnabled() ? syncOf(g.name) : null;
       const header = h_flex().id(`agent-section-${g.id}`).mt(6).h(24).px(8).gap(7).flex_none().items_center()
         .text_size(11.5).font_semibold().text_color(here ? t.foreground : t.muted).rounded(7)
         .when(here, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
@@ -848,6 +855,9 @@ export class AgentList {
         .child(div().truncate().child(g.label))
         .when(agentCount(g.members) > 0, el => el.child(div().font_medium().text_color(t.dim).child(String(agentCount(g.members)))))
         .child(div().flex_1())
+        .when(outOfSync(sync), el => el.child((this.syncHost ??= new SyncCardHost()).wire(h_flex().id(`dotfiles-${g.id}`).flex_none().h(16).px(4).gap(3).items_center().rounded(4)
+          .text_size(10).font_medium().text_color(t.warning ?? "#f59e0b").hover(s => s.bg(t.hover)).cursor_pointer()
+          .child(svg("mods/workspace-chrome/git-compare.svg").size(11).flex_none()).child(div().child(syncLabel(sync))), g.name)))
         // The accounts its agents use, as tags on the right: Claude before Codex, then by name.
         .children(g.accounts.map(acct => newest.get(acct)).filter(Boolean)
           .sort((x, y) => x.app.localeCompare(y.app) || x.acct.localeCompare(y.acct))

@@ -1,6 +1,6 @@
 // Clone of the shipped sheet-side (main layout), for main-nav. Local changes are in
 // agents.js (NavGroup, usage, records, ...); here the Agents heading opens this mod's own
-// sort menu, which adds NavGroup and the sub-agent records switch.
+// sort menu, which adds NavGroup, the sub-agent records switch and the remote dotfiles check.
 
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
@@ -9,6 +9,7 @@ import { AgentList, groupedBySpace, sortMenu, sortOf, usageCard } from "./agents
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { MachineIcons, machineGlyph } from "./machine-icons.js";
 import { SpaceList } from "./spaces.js";
+import { DotfilesSync, SyncCardHost, cardClosed, outOfSync, syncCard, syncLabel, syncOf } from "./dotfiles-sync.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
 
 // Local (main-nav): the top row's Spaces button folds the spaces block to just the search
@@ -21,6 +22,11 @@ const foldedSize = () => searchHidden() ? 0 : 40;
 const spacesPx = () => findNode(layout(), "spaces")?.size?.px ?? Infinity;
 const spacesHidden = () => spacesPx() <= 44;
 const toggleSpaces = () => run("layout.resize", spacesHidden() ? { id: "spaces", weight: 1 } : { id: "spaces", px: foldedSize() });
+
+// Local (main-nav): the top row's dotfiles button (dotfiles-sync.js): dim when this computer's
+// dotfiles match upstream, amber with ↓/↑ counts when behind or ahead. Hovering opens the
+// details card (commits, uncommitted files, Fetch now, Sync with Claude); a click pins it.
+// None until the first check, or without the repo.
 
 // Local (main-nav, macOS): the top row's cup keeps the Mac awake with caffeinate. It runs
 // detached (exec caps a child at 10 minutes), so it outlives the app; the button finds it
@@ -37,6 +43,7 @@ export default class SheetSide extends View {
     const options = props();
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
     if (options?.sortMenu) { this.sortMenu = true; return; }
+    if (options?.dotfilesCard) { this.dotfilesCard = options.dotfilesCard; this.overlay = options.overlay; return; }
     if (options?.usageCard) {
       // Says it's open, so the sidebar knows when it's closed from here (see AgentList.usageFooter).
       this.usageCard = options.usageCard;
@@ -53,6 +60,8 @@ export default class SheetSide extends View {
     } else if (this.part === "agents") {
       this.agents = new AgentList(cx, persist);
     } else if (this.part === "top" && persist) {
+      this.dotfiles = new DotfilesSync(cx);
+      this.syncHost = new SyncCardHost();
       this.caffeinated = false;
       const check = () => cx.spawn(async cx => {
         const on = await caffeinateRunning();
@@ -79,6 +88,7 @@ export default class SheetSide extends View {
 
   async close() {
     if (this.usageCard && shared("usage.card") === this.overlay) setShared("usage.card", null);
+    if (this.dotfilesCard) cardClosed(this.overlay);
   }
 
   button(t, id, glyph, label, action) {
@@ -116,6 +126,14 @@ export default class SheetSide extends View {
       .tooltip(awake ? "Keeping the Mac awake: click to allow sleep" : "Keep the Mac awake (caffeinate)")
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => this.toggleCaffeinate(cx))
       .child(svg("mods/sheet-side-nav/caffeinate.svg").size(15).flex_none()) : null;
+    // Local: this computer's dotfiles vs upstream (dotfiles-sync.js).
+    const sync = syncOf(null);
+    const behind = outOfSync(sync);
+    const cardOpen = shared("dotfiles.card")?.name === "";
+    const syncButton = sync && this.syncHost ? this.syncHost.wire(h_flex().id("sheet-dotfiles-sync").h(26).min_w(26).flex_none().px(behind ? 6 : 0).gap(4).items_center().justify_center().rounded(7)
+      .text_size(11.5).font_medium().text_color(behind ? AMBER(t) : t.dim).when(cardOpen, el => el.bg(t.hover)).hover(s => s.bg(t.hover).text_color(behind ? AMBER(t) : t.foreground)).cursor_pointer()
+      .child(svg("mods/workspace-chrome/git-compare.svg").size(behind ? 14 : 15).flex_none())
+      .when(behind, el => el.child(div().child(syncLabel(sync)))), null) : null;
     if (narrow) {
       // The bottom expand button stays clear of the native title bar at any zoom.
       const rail = h_flex().size_full().justify_center();
@@ -124,9 +142,9 @@ export default class SheetSide extends View {
 
     // The window buttons take this row's left side, so the search field sits under them.
     // pt(11): the row's middle meets the tab labels' (46 - 35/2), one line across the top.
-    if (hasLights || folded || searchHidden()) return h_flex().size_full().pt(11).pr(8).gap(3).items_center().justify_end().when(Boolean(cupButton), el => el.child(cupButton)).child(spacesButton).child(toggle);
+    if (hasLights || folded || searchHidden()) return h_flex().size_full().pt(11).pr(8).gap(3).items_center().justify_end().when(Boolean(syncButton), el => el.child(syncButton)).when(Boolean(cupButton), el => el.child(cupButton)).child(spacesButton).child(toggle);
     return h_flex().size_full().pt(11).pl(10).pr(8).gap(3).items_center().child(this.search(t, mac, width))
-      .when(Boolean(cupButton), el => el.child(cupButton)).child(spacesButton).child(toggle);
+      .when(Boolean(syncButton), el => el.child(syncButton)).when(Boolean(cupButton), el => el.child(cupButton)).child(spacesButton).child(toggle);
   }
 
   // "Agents 12": the window has no status row to count them. Grouped by space, no
@@ -209,7 +227,7 @@ export default class SheetSide extends View {
   agentList(t, narrow) {
     const current = sortOf();
     const sort = this.button(t, "sheet-agent-sort", current.icon, `Sort agents: ${current.label}`,
-      () => openOverlay({ mod: "sheet-side-nav", kind: "popup", width: 280, height: 212, props: { sortMenu: true } }));
+      () => openOverlay({ mod: "sheet-side-nav", kind: "popup", width: 280, height: 243, props: { sortMenu: true } }));
     const rows = this.agents.rows(t, narrow);
     const usage = narrow ? null : this.agents.usageFooter(t);
     return v_flex().size_full().min_h(0).text_size(13)
@@ -231,6 +249,7 @@ export default class SheetSide extends View {
     if (this.menu) return this.menu.render(t);
     if (this.sortMenu) return sortMenu(t);
     if (this.usageCard) return usageCard(t, this.usageCard);
+    if (this.dotfilesCard) return syncCard(t, this.dotfilesCard.name, this.overlay);
     const root = layout();
     const node = findNode(root, SIDEBAR.id);
     const width = node?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
