@@ -1,9 +1,11 @@
 // Clone of the shipped sheet-pane header (main layout), for main-nav.
-// Local change: a "move" button (terminal panes) opens the pane-move picker.
+// Local changes (terminal panes): a "move" button opens the pane-move picker;
+// a "copy ref" button puts the terminal's address (t7, or machine/t7) on the
+// clipboard, for handing to an agent (`hc read t7`, `hc send t7 ...`).
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, theme, home } from "herdr";
+import { panes, props, run, theme, home, notify } from "herdr";
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -45,9 +47,15 @@ export default class Pane extends View {
     run("mod.open", { name: "pane-move" });
   }
 
-  button(t, id, icon, command, args, path = `mods/pane/${icon}.svg`) {
+  copyRef(terminal, cx) {
+    cx.write_to_clipboard(terminal);
+    notify({ title: "Pane ref copied", body: terminal, level: "success", timeout: 2000 });
+  }
+
+  button(t, id, icon, command, args, path = `mods/pane/${icon}.svg`, tip = null) {
     return div()
       .id(id)
+      .when(Boolean(tip), el => el.tooltip(tip))
       .p(3)
       .rounded(4)
       .text_color(t.dim)
@@ -55,6 +63,7 @@ export default class Pane extends View {
       .on_click((_e, cx) => {
         cx.stop_propagation();
         if (command === "pane-move") this.move(args.pane);
+        else if (command === "copy-ref") this.copyRef(args.terminal, cx);
         else run(command, args);
       })
       .child(svg(path).size(14));
@@ -96,7 +105,9 @@ export default class Pane extends View {
       .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
       .when(this.hovered, el => el
-        .when(Boolean(p.terminal), el => el.child(this.button(t, `ph-m-${pane}`, "move", "pane-move", { pane }, "mods/sheet-pane-nav/move.svg")))
+        .when(Boolean(p.terminal), el => el
+          .child(this.button(t, `ph-c-${pane}`, "copy", "copy-ref", { terminal: p.terminal }, "mods/sheet-pane-nav/copy.svg", `Copy ref (${p.terminal})`))
+          .child(this.button(t, `ph-m-${pane}`, "move", "pane-move", { pane }, "mods/sheet-pane-nav/move.svg")))
         .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
         .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))
         .child(this.button(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }))
