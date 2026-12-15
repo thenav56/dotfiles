@@ -6,12 +6,19 @@ accounts. Each account has its own `accounts/<email>/` dir, used as
 only the login differs. Launching never logs in: when an account has no
 credentials it points at `codex-as login <email>`.
 
-Script: `commands/codex-as` (a single-file `uv run --script`, deps `pyyaml`
-and `rich`).
+Scripts:
+
+- `commands/codex-as.py`: a single-file `uv run --script` (deps `pyyaml` and
+  `rich`) that picks the account, sets up its dir and writes the codex command
+  line to a temp file
+- `commands/codex-as`: a POSIX `sh` launcher that runs `codex-as.py`, then
+  sources that file and execs codex. Codex replaces the launcher process, so
+  it is the terminal's foreground program rather than a child of `uv`
 
 ## Setup
 
-`./install` (dotbot) links `~/.local/bin/codex-as` to `commands/codex-as`.
+`./install` (dotbot) links `~/.local/bin/codex-as` to the launcher
+`commands/codex-as`, which finds `codex-as.py` next to its real path.
 Other tools it calls:
 
 - `codex` on `PATH`, required

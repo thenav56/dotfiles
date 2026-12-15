@@ -1,17 +1,23 @@
-"""Tests for codex-as (selectors, shared-state links, credentials, default link)."""
+"""Tests for codex-as (selectors, shared-state links, credentials, default link,
+shell launcher)."""
 import fcntl
 import importlib.machinery
 import importlib.util
 import json
 import os
+import shlex
+import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
 
 import pytest
 
-# codex-as has no .py extension: load it with an explicit SourceFileLoader.
-_path = Path(__file__).resolve().parent.parent / "commands" / "codex-as"
+# codex-as.py is the Python half of the codex-as launcher; it lives outside
+# any package, so load it with an explicit SourceFileLoader.
+_COMMANDS = Path(__file__).resolve().parent.parent / "commands"
+_path = _COMMANDS / "codex-as.py"
 _loader = importlib.machinery.SourceFileLoader("codex_as", str(_path))
 _spec = importlib.util.spec_from_loader("codex_as", _loader)
 cx = importlib.util.module_from_spec(_spec)
@@ -481,3 +487,133 @@ def test_accounts_json(home, capsys):
 def test_accounts_rejects_extra_args(home):
     _write_config()
     assert cx.main(["accounts", "--bogus"]) == 2
+
+
+# --- exec hand-off to the shell launcher -------------------------------------
+
+NASTY = ["a b", "it's", 'say "hi"', "$HOME", "`id`", "line1\nline2", "--flag=x y", ""]
+
+
+def _source(exec_file: Path) -> list[str]:
+    """Source the exec file with sh; return [CODEX_HOME, exe, *args]."""
+    out = subprocess.run(
+        ["sh", "-c", '. "$1"; printf "%s\\0" "$CODEX_HOME" "$@"', "sh", str(exec_file)],
+        capture_output=True, check=True,
+    ).stdout.decode()
+    return out.split("\0")[:-1]
+
+
+@pytest.fixture
+def exec_file(tmp_path, monkeypatch):
+    f = tmp_path / "exec.sh"
+    monkeypatch.setenv("CODEX_AS_EXEC_FILE", str(f))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    return f
+
+
+def test_launch_writes_exec_file(home, execs, exec_file):
+    _write_config()
+    cfg = _login("a@x.org")
+    with pytest.raises(SystemExit) as exc:
+        cx.launch("a@x.org", NASTY)
+    assert exc.value.code == 0
+    assert execs == []
+    assert _source(exec_file) == [str(cfg), "/fake/bin/codex", *NASTY]
+    assert "CODEX_AS_EXEC_FILE" not in exec_file.read_text()
+
+
+def test_launch_default_writes_exec_file(home, execs, exec_file):
+    _write_config()
+    _login("a@x.org")
+    assert cx.cmd_set_default("a@x.org") == 0
+    with pytest.raises(SystemExit) as exc:
+        cx.launch_default(NASTY)
+    assert exc.value.code == 0
+    assert execs == []
+    assert _source(exec_file) == [str(home / "accounts" / "default"),
+                                  "/fake/bin/codex", *NASTY]
+
+
+def test_login_writes_exec_file(home, execs, exec_file):
+    _write_config()
+    with pytest.raises(SystemExit) as exc:
+        cx.cmd_login("Home", NASTY)
+    assert exc.value.code == 0
+    assert execs == []
+    assert _source(exec_file) == [str(home / "accounts" / "c@y.org"),
+                                  "/fake/bin/codex", "login", *NASTY]
+
+
+def test_exec_codex_exports_changes_and_unsets_removed(exec_file, monkeypatch):
+    monkeypatch.setenv("CODEX_AS_KEEP", "same")
+    monkeypatch.setenv("CODEX_AS_GONE", "x")
+    env = {k: v for k, v in os.environ.items() if k != "CODEX_AS_GONE"}
+    env["CODEX_AS_NEW"] = "it's $new"
+    with pytest.raises(SystemExit):
+        cx.exec_codex("/bin/x", ["argv0", "a"], env)
+    lines = exec_file.read_text().splitlines()
+    assert lines == ["export CODEX_AS_NEW='it'\"'\"'s $new'",
+                     "unset CODEX_AS_GONE",
+                     "set -- /bin/x a"]
+
+
+# --- shell launcher (end to end) -------------------------------------------
+
+needs_uv = pytest.mark.skipif(shutil.which("uv") is None, reason="uv not on PATH")
+
+
+@pytest.fixture
+def launcher_env(tmp_path, home, shared):
+    """Env for running commands/codex-as with a recording stub first on PATH."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    out = tmp_path / "stub.out"
+    stub = bindir / "codex"
+    stub.write_text(
+        "#!/bin/sh\n"
+        "{\n"
+        "  printf '%s\\0' \"$$\" \"$CODEX_HOME\" \"${CODEX_AS_EXEC_FILE+set}\"\n"
+        "  printf '%s\\0' \"$@\"\n"
+        f"}} > {shlex.quote(str(out))}\n"
+    )
+    stub.chmod(0o755)
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("CODEX_HOME", "CODEX_AS_EXEC_FILE", "CODEX_AS_DEFAULT_LINK")}
+    env.update(PATH=f"{bindir}{os.pathsep}{env.get('PATH', '')}",
+               CODEX_AS_HOME=str(home), CODEX_AS_SHARED=str(shared), TMPDIR=str(tmpdir))
+    return env, out, tmpdir
+
+
+def _run_launcher(args: list[str], env: dict) -> tuple[subprocess.Popen, str]:
+    proc = subprocess.Popen([str(_COMMANDS / "codex-as"), *args], env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    output, _ = proc.communicate(timeout=300)
+    return proc, output
+
+
+@needs_uv
+def test_launcher_execs_codex_in_its_own_process(home, launcher_env):
+    env, out, tmpdir = launcher_env
+    _write_config()
+    cfg = _login("a@x.org")
+    proc, output = _run_launcher(["a@x.org", "--", *NASTY], env)
+    assert proc.returncode == 0, output
+    pid, codex_home, exec_file_set, *args = out.read_bytes().decode().split("\0")[:-1]
+    assert int(pid) == proc.pid
+    assert codex_home == str(cfg)
+    assert exec_file_set == ""
+    assert args == NASTY
+    assert list(tmpdir.glob("codex-as.*")) == []
+
+
+@needs_uv
+def test_launcher_python_failure_skips_codex(launcher_env):
+    env, out, tmpdir = launcher_env
+    _write_config()
+    proc, output = _run_launcher(["nobody@zzz.org"], env)
+    assert proc.returncode != 0, output
+    assert not out.exists()
+    assert list(tmpdir.glob("codex-as.*")) == []
