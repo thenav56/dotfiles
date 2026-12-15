@@ -16,6 +16,7 @@
 //   Grouped, a folded "No agent" section in Priority; toggled from the sort menu (shared
 //   "agents.empty", default on). Not in the agent order, counts, usage or the rail. Backlog
 //   spaces left out (the top bar's Backlog button goes there).
+// - 💬 after an agent's title while its question round (mods/questions) has unsent questions.
 // - You-are-here on headers: when no visible row shows where focus is (a pane without an agent,
 //   a folded space or machine), the nearest visible header holding it is drawn selected.
 
@@ -24,6 +25,17 @@ import { h_flex, v_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, hc, run, shared, setShared, setAgentOrder, window, layoutOptions, openOverlay, closeOverlay, props } from "herdr";
 import { markFill, nameBesideMark, spaceMark } from "./spaces.js";
 import { compareMachines, machineGlyph } from "./machine-icons.js";
+
+// Questions not yet sent in a terminal's live round; same rule as sheet-tabs-nav's Questions badge.
+function pendingQuestions(term, store) {
+  const raw = term?.labels?.["questions.round"];
+  if (!raw) return 0;
+  let r = null;
+  try { r = JSON.parse(raw); } catch {}
+  if (!Array.isArray(r?.questions)) return 0;
+  const saved = store[term.address]?.rounds?.find(s => s.id === r.id);
+  return r.questions.filter(q => !saved?.answers?.[q.id]?.sent).length;
+}
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 const urgency = status => rank[status] ?? 0;
@@ -443,7 +455,7 @@ export class AgentList {
   }
 
   row(t, a, { label, detail }, members, now, opts) {
-    const { byPriority, navGroup, folded, forced, machine, dot, archivable, branch } = opts;
+    const { byPriority, navGroup, folded, forced, machine, dot, archivable, branch, asking } = opts;
     const toggle = (_e, cx) => {
       cx.stop_propagation();
       saveHelperChoices({ ...helperChoices(), [a.address]: !folded });
@@ -478,7 +490,9 @@ export class AgentList {
         .when(members.length > 0 && !forced, icon => icon.on_click(toggle))))
       .child(h_flex().flex_1().min_w(0).items_center().gap(5)
         .child(div().min_w(0).max_w(full && detail ? 112 : 200).truncate().text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground).child(title))
-        .when(full && Boolean(detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`))))
+        .when(full && Boolean(detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`)))
+        .when(asking > 0, el => el.child(div().id(`asking-${a.address}`).flex_none().text_size(11.5)
+          .tooltip(`${asking} question${asking === 1 ? "" : "s"} waiting`).child("💬"))))
       .when(Boolean(machine) && !navGroup && !a.pinned, el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
       .when(members.length > 0, el => el.child(h_flex().id(`helper-fold-${a.address}`).gap(2).flex_none().items_center()
         .text_size(11.5).text_color(folded ? t[helperStatus] ?? t.dim : t.dim)
@@ -663,6 +677,7 @@ export class AgentList {
     if (this.persist) this.remember(list);
     const listed = new Map(list.map(a => [a.address, a.status]));
     const byAddress = new Map(all.map(k => [k.address, k]));
+    const questionStore = shared("questions") ?? {};
     const families = new Map();
     for (const k of all) {
       if (!k.parent || k.state !== "live") continue;
@@ -903,7 +918,8 @@ export class AgentList {
         const last = i === members.length - 1;
         const branch = indent ? (last ? "└" : "├") : null;
         const pass = indent ? (last ? "" : "│") : null;
-        return [this.row(t, a, titles.get(a.address), kids, now, { byPriority, navGroup, folded, forced, machine: machineOf(a), dot, archivable, branch }),
+        return [this.row(t, a, titles.get(a.address), kids, now, { byPriority, navGroup, folded, forced, machine: machineOf(a), dot, archivable, branch,
+          asking: pendingQuestions(byAddress.get(a.address), questionStore) }),
           ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority, pass)))];
       }) : [])];
     });
