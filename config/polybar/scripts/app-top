@@ -7,6 +7,8 @@
                                under the bar (polybar click; i3 floats it by
                                its instance name, see config/i3.config); a
                                second click closes it
+    app-top {mem|cpu} --brief  top 3 apps, one per line, for a notification
+                               (commands/resource-alert.sh)
 
 Processes are grouped under the application that started them: walk up the
 parent chain and stop below the first "launcher" (init, systemd, i3, a shell,
@@ -126,25 +128,34 @@ def mem_frame():
                 ram = r["Pss"]
             if r["SwapPss"] is not None:
                 swap = r["SwapPss"]
-        a = apps.setdefault(app_of(pid), [0, 0, 0])
+        a = apps.setdefault(app_of(pid), [0, 0, 0, (0, "")])
         a[0] += ram
         a[1] += swap
         a[2] += 1
+        a[3] = max(a[3], (ram, procs[pid][0]))
 
     mem = kib_fields(read("/proc/meminfo"),
                      ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"))
     used = mem["MemTotal"] - mem["MemAvailable"]
-    header = (f"RAM {gib(used).strip()} / {gib(mem['MemTotal']).strip()}"
+    total = mem["MemTotal"]
+    header = (f"RAM {gib(used).strip()} / {gib(total).strip()}"
+              f" ({100 * used / total:.0f}%)"
               f" · avail {gib(mem['MemAvailable']).strip()}"
               f" · swap {gib(mem['SwapTotal'] - mem['SwapFree']).strip()}")
 
     rows = sorted(apps.items(), key=lambda kv: kv[1][0] + kv[1][1], reverse=True)
-    lines = [f"{'RAM':>6} {'swap':>6}  app"]
-    for app, (ram, swap, n) in rows[:TOP]:
-        count = f" ({n})" if n > 1 else ""
+    lines = [f"{'RAM':>6} {'%':>4} {'swap':>6}  app ▸ biggest process"]
+    for app, (ram, swap, n, (top_ram, top_name)) in rows[:TOP]:
         sw = gib(swap) if swap >= 51200 else "     -"  # hide < 50 MiB
-        lines.append(f"{gib(ram)} {sw}  {app}{count}")
+        lines.append(f"{gib(ram)} {100 * ram / total:3.0f}% {sw}  {app}"
+                     + biggest(n, top_name, gib(top_ram).strip()))
     return header, lines
+
+
+def biggest(n, name, amount):
+    """' (n) ▸ name amount' for a multi-process app, so one hog inside a
+    group (Firefox's extensions process, say) is not hidden by the total."""
+    return f" ({n}) ▸ {name} {amount}" if n > 1 else ""
 
 
 def cpu_totals():
@@ -176,9 +187,10 @@ class CpuFrames:
             old = procs0.get(pid)
             # Same pid and name: the same process, not a reused pid.
             used = ticks - old[3] if old and old[0] == name else 0
-            a = apps.setdefault(app_of(pid), [0, 0])
+            a = apps.setdefault(app_of(pid), [0, 0, (0, "")])
             a[0] += used
             a[1] += 1
+            a[2] = max(a[2], (used, name))
 
         ncpu = os.cpu_count() or 1
         busy = 100 * (busy1 - busy0) / max(total1 - total0, 1)
@@ -186,13 +198,15 @@ class CpuFrames:
         header = f"CPU {busy:4.1f}% of {ncpu} cores · load {load}"
 
         rows = sorted(apps.items(), key=lambda kv: kv[1][0], reverse=True)
-        lines = [f"{'CPU%':>6}  app"]
-        for app, (ticks, n) in rows[:TOP]:
+        # CPU% is of one core (as top); "all" is of the whole machine.
+        lines = [f"{'CPU%':>6} {'all':>5}  app ▸ biggest process"]
+        for app, (ticks, n, (top_ticks, top_name)) in rows[:TOP]:
             pct = 100 * ticks / TICK / secs
             if pct < 0.05:
                 break
-            count = f" ({n})" if n > 1 else ""
-            lines.append(f"{pct:6.1f}  {app}{count}")
+            top_pct = 100 * top_ticks / TICK / secs
+            lines.append(f"{pct:6.1f} {pct / ncpu:4.1f}%  {app}"
+                         + biggest(n, top_name, f"{top_pct:.0f}%"))
         return header, lines
 
 
@@ -214,6 +228,8 @@ def watch(mode):
             if ready and os.read(fd, 1) in (b"q", b"\x1b"):
                 return
             header, lines = frame()
+            cols = os.get_terminal_size(fd).columns
+            lines = [ln[:cols] for ln in lines]  # cut, don't wrap
             out.write("\033[H\033[J" + header + "\n\n" + "\n".join(lines)
                       + f"\n\n\033[2mevery {INTERVAL}s · q/Esc closes\033[0m")
             out.flush()
@@ -242,7 +258,8 @@ def popup(mode):
 
 def main(args):
     if not args or args[0] not in TITLES:
-        sys.exit(f"usage: {os.path.basename(sys.argv[0])} {{mem|cpu}} [--watch|--popup]")
+        sys.exit(f"usage: {os.path.basename(sys.argv[0])} {{mem|cpu}}"
+                 " [--watch|--popup|--brief]")
     mode, flags = args[0], args[1:]
     if "--popup" in flags:
         popup(mode)
@@ -253,8 +270,24 @@ def main(args):
         if mode == "cpu":
             time.sleep(INTERVAL)
         header, lines = frame()
-        print(header)
-        print("\n".join(lines))
+        if "--brief" in flags:
+            print("\n".join(brief(mode, line) for line in lines[1:4]))
+        else:
+            print(header)
+            print("\n".join(lines))
+
+
+def brief(mode, line):
+    """A table row reworded for a proportional font: app first, no columns."""
+    if mode == "mem":
+        ram, pct, swap, app = line.split(None, 3)
+        extra = f", +{swap} swap" if swap != "-" else ""
+        amount = f"{ram} ({pct}{extra})"
+    else:
+        cpu, _, app = line.split(None, 2)
+        amount = f"{cpu}% CPU"
+    app, _, top = app.partition(" ▸ ")
+    return f"{app}: {amount}" + (f" · biggest {top}" if top else "")
 
 
 if __name__ == "__main__":
