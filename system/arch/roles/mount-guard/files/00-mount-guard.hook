@@ -1,0 +1,14 @@
+# Abort any pacman transaction while an fstab mount (e.g. /boot) is missing,
+# so a kernel upgrade can't land on / instead of the ESP. See mount-guard.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Checking required mounts (mount-guard)...
+When = PreTransaction
+Exec = /usr/local/bin/mount-guard check
+AbortOnFail

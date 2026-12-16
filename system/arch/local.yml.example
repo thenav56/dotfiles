@@ -75,6 +75,13 @@ wireless_iface: wlan0
 # GRUB menu countdown in seconds.
 # grub_timeout: 1
 
+# --- Mount guard (roles/mount-guard) ----------------------------------------
+# Non-fstab mounts to watch (e.g. pam_mount volumes). Alert-only: polybar
+# shows them when missing and their dirs get chattr +i; they don't block
+# pacman (fstab mounts like /boot do, automatically).
+# mount_guard_extra_mounts:
+#   - /mnt/encrypted_data
+
 # --- Swap (roles/swap, only used when feature_swap = true) ------------------
 # NOTE: overriding REPLACES the whole dict — list every key you want.
 # swap_vars:

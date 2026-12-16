@@ -7,7 +7,7 @@ Two playbooks drive the lifecycle of an Arch box:
 - **`playbooks/system-sync.yml`** — ongoing config sync. Runs on the
   booted system as your regular user, with `--ask-become-pass`.
 
-Everything else (16 roles, group_vars, inventory, ansible.cfg) sits
+Everything else (17 roles, group_vars, inventory, ansible.cfg) sits
 under this directory.
 
 ## First-time setup
@@ -20,6 +20,13 @@ either playbook.
 cd system/arch
 cp local.yml.example local.yml
 $EDITOR local.yml
+```
+
+To version your own values, keep them in a tracked `local.<name>.yml`
+and symlink it (the repo owner's is `local.navin.yml`):
+
+```bash
+ln -s local.<name>.yml local.yml
 ```
 
 Then bootstrap Ansible and the Galaxy collections it depends on:

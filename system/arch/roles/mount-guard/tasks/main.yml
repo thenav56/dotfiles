@@ -1,0 +1,39 @@
+---
+# Guard against missing mounts. If /boot (ESP) isn't mounted, a kernel
+# upgrade lands on / while GRUB boots the old kernel from the ESP -> next
+# boot has no modules for it -> broken system. See files/mount-guard.
+- name: install mount-guard script
+  ansible.builtin.copy:
+    src: mount-guard
+    dest: /usr/local/bin/mount-guard
+    mode: "0755"
+
+- name: list extra (non-fstab) mounts to watch
+  ansible.builtin.copy:
+    dest: /etc/mount-guard.conf
+    mode: "0644"
+    content: |
+      # Managed by ansible (mount-guard role, mount_guard_extra_mounts).
+      # Alert-only mounts: shown by `mount-guard status`, never block pacman.
+      {% for m in mount_guard_extra_mounts %}
+      {{ m }}
+      {% endfor %}
+
+- name: ensure pacman hooks dir
+  ansible.builtin.file:
+    path: /etc/pacman.d/hooks
+    state: directory
+    mode: "0755"
+
+- name: pacman hook - abort transactions while an fstab mount is missing
+  ansible.builtin.copy:
+    src: 00-mount-guard.hook
+    dest: /etc/pacman.d/hooks/00-mount-guard.hook
+    mode: "0644"
+
+# chattr +i on the dirs under the mounts: anything writing to an unmounted
+# mountpoint now fails loudly instead of filling /. Skips non-empty dirs.
+- name: lock mountpoint dirs on / (chattr +i)
+  ansible.builtin.command: /usr/local/bin/mount-guard lock
+  register: mount_guard_lock
+  changed_when: "'locked ' in mount_guard_lock.stdout"

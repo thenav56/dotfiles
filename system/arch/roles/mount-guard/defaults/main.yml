@@ -1,0 +1,8 @@
+---
+# Default vars for the mount-guard role.
+# Overridable from group_vars/all.yml or local.yml.
+
+# Mounts outside fstab (e.g. pam_mount volumes) to watch. Alert-only:
+# shown by `mount-guard status` (polybar) and locked with chattr +i, but
+# they don't block pacman. fstab mounts are picked up automatically.
+mount_guard_extra_mounts: []

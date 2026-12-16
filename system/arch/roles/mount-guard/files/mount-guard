@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# mount-guard: notice missing mounts before they do damage.
+#
+# Why: if /boot (ESP) fails to mount, a kernel upgrade writes the new kernel
+# into the empty /boot dir on / while GRUB keeps loading the old one from the
+# ESP. Next boot: old kernel + new modules -> no vfat, no dm_crypt -> broken.
+# Same trap for any mountpoint: apps silently write into the empty dir on /.
+#
+#   mount-guard check    exit 1 if an fstab mount is missing (pacman hook)
+#   mount-guard status   one line for status bars; empty when all is well
+#   mount-guard lock     chattr +i the mountpoint dirs on / (root), so writes
+#                        fail while unmounted. Undo per dir via a bind mount
+#                        of / and `chattr -i`.
+#
+# Required mounts:
+#   fstab  every fstab entry except /, swap, noauto, nofail  -> blocks pacman
+#   extra  paths in /etc/mount-guard.conf (pam_mount, NFS..) -> alert only
+#   status also flags mounts that stop answering (stale NFS)
+#
+# Bypass the pacman check once (until reboot): sudo touch /run/mount-guard.skip
+set -euo pipefail
+
+CONF=/etc/mount-guard.conf
+SKIP=/run/mount-guard.skip
+
+fstab_mounts() {
+    findmnt --fstab -rn -o TARGET,OPTIONS | while read -r target opts; do
+        [[ $target == /* && $target != / ]] || continue
+        [[ ,$opts, == *,noauto,* || ,$opts, == *,nofail,* ]] && continue
+        printf '%b\n' "$target" # findmnt -r escapes spaces as \x20
+    done
+}
+
+extra_mounts() {
+    [[ -r $CONF ]] || return 0
+    grep -vE '^[[:space:]]*(#|$)' "$CONF" || true
+}
+
+# findmnt reads the mount table only; it never touches the fs, so a dead
+# NFS server can't hang it (unlike mountpoint/stat).
+is_mounted() { findmnt -rn --mountpoint "$1" >/dev/null; }
+
+missing() {
+    local m
+    while read -r m; do
+        [[ -n $m ]] && ! is_mounted "$m" && echo "$m"
+    done
+    return 0
+}
+
+# Mounted but not answering (dead NFS/network server).
+stale() {
+    local m
+    while read -r m; do
+        [[ -n $m ]] && is_mounted "$m" &&
+            ! timeout -k 1 2 stat -f -- "$m" >/dev/null 2>&1 && echo "$m"
+    done
+    return 0
+}
+
+cmd_check() {
+    if [[ -e $SKIP ]]; then
+        echo "mount-guard: check skipped ($SKIP exists)"
+        return 0
+    fi
+    local miss
+    miss=$(fstab_mounts | missing)
+    [[ -z $miss ]] && return 0
+    echo "mount-guard: required mounts are NOT mounted:"
+    sed 's/^/    /' <<<"$miss"
+    echo "Fix them (or reboot) before touching packages."
+    echo "Bypass once: sudo touch $SKIP"
+    return 1
+}
+
+cmd_status() {
+    local all miss dead msg=
+    all=$( { fstab_mounts; extra_mounts; } | sort -u)
+    miss=$(missing <<<"$all" | tr '\n' ' ')
+    dead=$(stale <<<"$all" | tr '\n' ' ')
+    [[ -n $miss ]] && msg="unmounted: ${miss% }"
+    [[ -n $dead ]] && msg="${msg:+$msg · }stale: ${dead% }"
+    # Running kernel's modules gone = kernel changed on disk, reboot pending.
+    [[ -d /usr/lib/modules/$(uname -r) ]] || msg="${msg:+$msg · }reboot pending"
+    [[ -n $msg ]] && echo "$msg"
+    return 0
+}
+
+cmd_lock() {
+    [[ $EUID -eq 0 ]] || { echo "mount-guard lock: needs root" >&2; return 1; }
+    local tmp target dir
+    tmp=$(mktemp -d)
+    # Expand $tmp now: the EXIT trap runs after this function's locals are gone.
+    # shellcheck disable=SC2064
+    trap "umount -q '$tmp' 2>/dev/null; rmdir '$tmp'" EXIT
+    # Non-recursive bind: shows the dirs on / that the mounts sit on top of.
+    mount --bind / "$tmp"
+    while read -r target; do
+        [[ -n $target ]] || continue
+        dir=$tmp$target
+        if [[ ! -d $dir ]]; then
+            echo "skip $target: no such dir on / (nested mount?)"
+        elif [[ -n $(ls -A "$dir") ]]; then
+            echo "skip $target: dir on / is NOT empty, clean it first"
+        elif [[ $(lsattr -d "$dir" | cut -d' ' -f1) == *i* ]]; then
+            : # already locked
+        else
+            chattr +i "$dir"
+            echo "locked $target"
+        fi
+    done < <({ fstab_mounts; extra_mounts; } | sort -u)
+}
+
+case ${1:-} in
+check) cmd_check ;;
+status) cmd_status ;;
+lock) cmd_lock ;;
+*)
+    echo "usage: mount-guard check|status|lock" >&2
+    exit 2
+    ;;
+esac
