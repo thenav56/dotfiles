@@ -11,10 +11,13 @@
 #   mount-guard lock     chattr +i the mountpoint dirs on / (root), so writes
 #                        fail while unmounted. Undo per dir via a bind mount
 #                        of / and `chattr -i`.
+#   mount-guard selftest test check/status/pacman hook (root) against a
+#                        throwaway tmpfs; real mounts are never touched.
 #
 # Required mounts:
 #   fstab  every fstab entry except /, swap, noauto, nofail  -> blocks pacman
 #   extra  paths in /etc/mount-guard.conf (pam_mount, NFS..) -> alert only
+#   test   paths in /run/mount-guard.test -> treated like fstab (selftest)
 #   status also flags mounts that stop answering (stale NFS)
 #
 # Bypass the pacman check once (until reboot): sudo touch /run/mount-guard.skip
@@ -22,6 +25,7 @@ set -euo pipefail
 
 CONF=/etc/mount-guard.conf
 SKIP=/run/mount-guard.skip
+TEST=/run/mount-guard.test
 
 fstab_mounts() {
     findmnt --fstab -rn -o TARGET,OPTIONS | while read -r target opts; do
@@ -29,6 +33,13 @@ fstab_mounts() {
         [[ ,$opts, == *,noauto,* || ,$opts, == *,nofail,* ]] && continue
         printf '%b\n' "$target" # findmnt -r escapes spaces as \x20
     done
+}
+
+# Mounts that block pacman: fstab + selftest's throwaway mount.
+blocking_mounts() {
+    fstab_mounts
+    [[ -r $TEST ]] && cat "$TEST"
+    return 0
 }
 
 extra_mounts() {
@@ -64,7 +75,7 @@ cmd_check() {
         return 0
     fi
     local miss
-    miss=$(fstab_mounts | missing)
+    miss=$(blocking_mounts | missing)
     [[ -z $miss ]] && return 0
     echo "mount-guard: required mounts are NOT mounted:"
     sed 's/^/    /' <<<"$miss"
@@ -75,7 +86,7 @@ cmd_check() {
 
 cmd_status() {
     local all miss dead msg=
-    all=$( { fstab_mounts; extra_mounts; } | sort -u)
+    all=$( { blocking_mounts; extra_mounts; } | sort -u)
     miss=$(missing <<<"$all" | tr '\n' ' ')
     dead=$(stale <<<"$all" | tr '\n' ' ')
     [[ -n $miss ]] && msg="unmounted: ${miss% }"
@@ -111,12 +122,72 @@ cmd_lock() {
     done < <({ fstab_mounts; extra_mounts; } | sort -u)
 }
 
+FAILS=0
+assert() {
+    local desc=$1
+    shift
+    if "$@"; then
+        echo "PASS  $desc"
+    else
+        echo "FAIL  $desc"
+        FAILS=$((FAILS + 1))
+    fi
+}
+check_blocks() { ! cmd_check >/dev/null; }
+check_passes() { cmd_check >/dev/null; }
+status_lists() { cmd_status | grep -qF "$1"; }
+status_omits() { ! status_lists "$1"; }
+
+# Real pacman transaction (reinstall pacman-contrib) must be aborted by the
+# hook. If the hook were broken it would just reinstall it: harmless.
+pacman_blocked() {
+    local out
+    out=$(pacman -S --noconfirm pacman-contrib 2>&1) && return 1
+    grep -qF "required mounts are NOT mounted" <<<"$out" || {
+        sed 's/^/      /' <<<"$out" | tail -5
+        return 1
+    }
+}
+
+cmd_selftest() {
+    [[ $EUID -eq 0 ]] || { echo "selftest: needs root" >&2; return 1; }
+    [[ -e $SKIP ]] && { echo "selftest: remove $SKIP first" >&2; return 1; }
+    [[ -e $TEST ]] && { echo "selftest: $TEST exists (test running?)" >&2; return 1; }
+    local dir
+    dir=$(mktemp -d /tmp/mount-guard-test.XXXX)
+    # shellcheck disable=SC2064
+    trap "umount -q '$dir' 2>/dev/null; rmdir '$dir'; rm -f '$TEST'" EXIT
+    echo "$dir" >"$TEST"
+
+    echo "-- $dir required but NOT mounted"
+    assert "check blocks" check_blocks
+    assert "status lists it" status_lists "$dir"
+    if [[ ! -f /etc/pacman.d/hooks/00-mount-guard.hook ]]; then
+        assert "pacman hook installed" false
+    elif ! pacman -Q pacman-contrib >/dev/null 2>&1; then
+        echo "SKIP  pacman hook (pacman-contrib not installed)"
+    elif [[ -e /var/lib/pacman/db.lck ]]; then
+        echo "SKIP  pacman hook (pacman db locked)"
+    else
+        assert "pacman transaction aborted by hook" pacman_blocked
+    fi
+
+    mount -t tmpfs mount-guard-test "$dir"
+    echo "-- $dir mounted (tmpfs)"
+    assert "check passes" check_passes
+    assert "status omits it" status_omits "$dir"
+
+    ((FAILS == 0)) && echo "OK: all passed" || echo "FAILED: $FAILS"
+    ((FAILS == 0))
+}
+
 case ${1:-} in
 check) cmd_check ;;
 status) cmd_status ;;
 lock) cmd_lock ;;
+selftest) cmd_selftest ;;
 *)
-    echo "usage: mount-guard check|status|lock" >&2
+    echo "usage: mount-guard check|status|lock|selftest" >&2
     exit 2
     ;;
 esac
