@@ -14,6 +14,11 @@ Scripts:
 - `commands/codex-as`: a POSIX `sh` launcher that runs `codex-as.py`, then
   sources that file and execs codex. Codex replaces the launcher process, so
   it is the terminal's foreground program rather than a child of `uv`
+- `commands/codex-as.d/codex`: a symlink to the launcher, named `codex` so hc
+  names the terminal's agent `codex` (herdr shows the Codex icon) when it
+  starts codex-as, e.g. `hc run ... ~/.dotfiles/commands/codex-as.d/codex
+  default -- exec ...`. Its folder is not on `PATH`, so the launcher's lookup
+  of `codex` finds the real binary, not this link
 
 ## Setup
 
