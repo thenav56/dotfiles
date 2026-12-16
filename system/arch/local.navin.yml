@@ -1,0 +1,22 @@
+---
+username: navin
+
+hostname: nav-machine
+
+timezone: Asia/Kathmandu
+
+reflector_country: Singapore
+
+wireless_iface: wlan0
+
+swap_vars:
+  size: 16G
+  path: /swapfile
+  swappiness: 60
+
+feature_ddcutil: true
+feature_swap: true
+
+mount_guard_extra_mounts:
+  - /mnt/encrypted_data
+  - /home/navin/mnt/claude-sandbox
