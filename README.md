@@ -148,6 +148,7 @@ MAYBE NOT THIS ONE? Follow this
     - https://wiki.archlinux.org/title/pam_mount
         - Install the `pam_mount` package: https://wiki.archlinux.org/title/Pam_mount#Configuration
         - Update `/etc/security/pam_mount.conf.xml`: https://wiki.archlinux.org/title/Pam_mount#Global_(system)_configuration
+           - Make sure to use uuid like `path="/dev/disk/by-uuid/XXXXXXXX"` instead of `path="/dev/nvme1n1p2"`
         - Update `/etc/pam.d/system-login`: https://wiki.archlinux.org/title/Pam_mount#Login_manager_configuration
 - Per-user
     - Maybe use configuration in dot file https://wiki.archlinux.org/title/pam_mount#Local_(per-user)_configuration
