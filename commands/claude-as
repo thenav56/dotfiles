@@ -16,6 +16,8 @@ aliased `claude`:
     ~/.claude so conversation history and `--resume` are unified across
     accounts — backing up any pre-existing per-account copy first,
   * mark onboarding complete so the TUI skips its first-run wizard,
+  * set CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 (unless already set) so resuming
+    a session that began under another account skips the account dialog,
   * then `exec claude-custom` — which regenerates settings.json from the
     symlinked base+local and execs the real claude binary.
 
@@ -315,6 +317,10 @@ DEFAULT_LINK_ENV = "CLAUDE_AS_DEFAULT_LINK"
 # Valid default link names. They start with `default` and hold no `@` or `/`,
 # so they never name an account dir (folder-emails contain `@`).
 DEFAULT_LINK_RE = re.compile(r"default[A-Za-z0-9._-]*")
+
+# Sessions are shared across accounts and `default` moves between them, so
+# claude's "This session belongs to another account" dialog on resume is noise.
+ACCOUNT_DIALOG_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 
 # Claude's OAuth refresh lock: a mkdir-style lock (proper-lockfile semantics)
 # in the config dir. The holder touches its mtime every 5s; older than 60s =
@@ -862,6 +868,7 @@ def launch(email: str, passthrough: list[str], config_dir: Path | None = None) -
         raise SystemExit("claude-custom not found on PATH (needed to regenerate "
                          "settings.json and launch the real claude)")
     env = dict(os.environ)
+    env.setdefault(ACCOUNT_DIALOG_ENV, "1")
     env["CLAUDE_CONFIG_DIR"] = str(config_dir if config_dir is not None else cfg)
     if config_dir is not None:
         console.print(f"[green]launching[/green] claude as [bold]{DEFAULT_NAME}[/bold] "
@@ -3464,6 +3471,7 @@ def _exec_claude(args: list[str], config_dir: str | None) -> None:
     if not exe:
         raise SystemExit("neither claude-custom nor claude found on PATH")
     env = dict(os.environ)
+    env.setdefault(ACCOUNT_DIALOG_ENV, "1")
     env.pop("CLAUDE_CONFIG_DIR", None)
     if config_dir:
         env["CLAUDE_CONFIG_DIR"] = config_dir
