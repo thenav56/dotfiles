@@ -18,6 +18,7 @@ import { v_flex, h_flex, TextView, Textarea, TextareaState, ScrollHandle } from 
 import { terminals, panes, spaces, focused, theme, shared, setShared, hc, exec, notify, nextCommand, run, openOverlay, closeOverlay } from "herdr";
 
 const LABEL = "questions.round";
+const PANE_NAME = "❓ Questions"; // the pane header shows the mod's folder name otherwise
 const DISCUSS_LABEL = "questions.discuss"; // on a Discuss fork: {target, round, qid}
 // A fork's floating window: fork address -> {id, tab, hidden?}. Shared with
 // mods/discuss-bar, which closes the window (and clears this) when another tab
@@ -115,6 +116,10 @@ const answerText = (a) => {
   if (!head || !text) return head || text;
   return /[.!?]$/.test(head) ? `${head} ${text}` : `${head}. ${text}`;
 };
+// Content text as selectable Markdown (herdr-app copies a selection).
+const selectable = (id, md) => TextView.markdown(id, md).selectable(true);
+// Typed text as Markdown that keeps its line breaks.
+const typed = (s) => s.replace(/\n/g, "  \n");
 // The option `recommended` names, if it names one: Accept then picks it.
 const recOption = (q) => {
   const rec = (q.recommended ?? "").trim().toLowerCase();
@@ -146,6 +151,8 @@ export default class Questions extends View {
     this.expanded = new Set(); // `${round}-${qid}` of sent/earlier questions shown in full
     this.launching = null; // `${round}:${qid}` of the Discuss fork being started
     this.hoverOption = null; // `${round}-${qid}-${i}`: the option row under the pointer (shows its Explain)
+    this.clearing = null; // {round, tell}: the Clear confirmation bar, open for that round
+    this.clearReason = null; // TextareaState for its optional reason (made in makeInputs)
     this.scroll = ScrollHandle.new();
     this.synced = false; // a sync ran: rounds seen after it are news
     this.fresh = null; // {id, until}: a round that just arrived, highlighted until then
@@ -162,6 +169,7 @@ export default class Questions extends View {
     this.pendingShow = null; // {address, until}: a fork to show once the app sees it
     cx.timer.every(150, (cx) => this.showPending(cx));
     cx.timer.every(300, () => this.syncWindows());
+    this.named = new Set(); // panes already renamed (once each, so a failure doesn't repeat)
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
@@ -170,6 +178,18 @@ export default class Questions extends View {
         else if (c === "copy") this.copy(cx);
         cx.notify();
       }
+    });
+  }
+
+  // Question panes get a proper header name; one someone renamed keeps theirs.
+  // Checked on render (panes() is empty before the first one), so a new pane
+  // is named right away; the rename itself runs just after, outside render.
+  namePanes(cx) {
+    const unnamed = panes().filter((p) => p.mod === "questions" && !p.name && !this.named.has(p.pane));
+    if (!unnamed.length) return;
+    for (const p of unnamed) this.named.add(p.pane);
+    cx.timer.after(0, () => {
+      for (const p of unnamed) run("pane.rename", { pane: p.pane, name: PANE_NAME });
     });
   }
 
@@ -311,6 +331,15 @@ export default class Questions extends View {
       add(q.id, placeholder, a?.text ?? "");
     }
     add(NOTES, "Anything else to tell the agent (sent with the answers)", round.notes ?? "");
+    if (!this.clearReason) {
+      this.clearReason = TextareaState.new({ placeholder: "Reason (optional)" });
+      this.clearReason.set_auto_grow(1, 4);
+      this.clearReason.on("change", (_e, cx) => cx.notify());
+      this.clearReason.on("submit", (_e, cx) => {
+        const r = this.currentRound();
+        if (r && this.clearing?.round === r.id) this.clearRound(cx, r);
+      });
+    }
   }
 
   notesText(round) {
@@ -566,6 +595,31 @@ export default class Questions extends View {
     }
   }
 
+  // Clear: what `herdr-ask --clear` does, from the panel. Empties the agent's
+  // round label, so the round moves to Earlier rounds (unsent answers stay
+  // there, with Copy / Re-push). The agent hears of it only when asked to:
+  // after a /rewind the round is just dangling and it has nothing to learn.
+  clearRound(cx, round) {
+    const tell = Boolean(this.clearing?.tell);
+    const reason = (this.clearReason?.value() ?? "").trim();
+    const address = this.target?.address;
+    this.clearing = null;
+    this.clearReason?.release();
+    if (!address) return;
+    this.flush();
+    cx.spawn(async (cx) => {
+      const r = await hc(["label", address, `${LABEL}=`]).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (r.code !== 0) {
+        notify({ title: "Couldn't clear the round", body: (r.stderr || r.stdout || "hc label failed").trim(), level: "error", timeout: 6000 });
+      } else if (tell) {
+        const topic = round.topic ? ` ("${round.topic}")` : "";
+        const msg = `I cleared the question round${topic} from the question panel.${reason ? ` Reason: ${reason}` : ""}`;
+        this.sendOrCopy(cx, address, msg, "Cleared the round and told the agent");
+      } else notify({ title: "Questions", body: "Cleared the round", level: "success", timeout: 2000 });
+      cx.notify();
+    });
+  }
+
   // Sends a running fork a follow-up. Timed like Push: hc send waits while the
   // fork's input box holds a draft.
   askFork(cx, address, text) {
@@ -693,6 +747,7 @@ export default class Questions extends View {
   // ---------------------------------------------------------------- render
 
   render(cx) {
+    this.namePanes(cx);
     if (this.needsSync() && !this.syncing) {
       this.syncing = true;
       cx.timer.after(0, (cx) => {
@@ -886,9 +941,19 @@ export default class Questions extends View {
           .items_center()
           .gap(8)
           .when(fresh, (el) => el.child(div().flex_none().px(6).rounded(9).bg(t.accent).text_color(t.accent_foreground).text_size(10).font_semibold().child("NEW")))
-          .child(div().flex_1().min_w(0).text_size(15).font_semibold().child(r.topic || "Questions"))
-          .child(div().flex_none().text_size(11.5).text_color(t.dim).child(`${done}/${states.length} answered${sent ? ` · ${sent} sent` : ""}`)),
+          .child(div().flex_1().min_w(0).text_size(15).font_semibold().child(selectable(`q-topic-${r.id}`, r.topic || "Questions")))
+          .child(div().flex_none().text_size(11.5).text_color(t.dim).child(`${done}/${states.length} answered${sent ? ` · ${sent} sent` : ""}`))
+          .when(this.clearing?.round !== r.id, (el) =>
+            el.child(
+              this.smallButton(t, "q-clear", "Clear", () => {
+                this.clearing = { round: r.id, tell: false };
+                this.clearReason?.set_value("");
+                this.clearReason?.focus();
+              }, "Remove this round from the agent's panel, like herdr-ask --clear (asks first)"),
+            ),
+          ),
       )
+      .when(this.clearing?.round === r.id, (el) => el.child(this.clearBar(t, r, done - sent)))
       .child(
         // A click on a segment scrolls its question into view; the hit area is
         // taller than the 4px bar.
@@ -912,6 +977,99 @@ export default class Questions extends View {
                 })
                 .child(div().h(4).rounded(2).bg(s === "open" ? t.border : t.accent).when(s === "ready", (el) => el.opacity(0.45)));
             }),
+          ),
+      );
+  }
+
+  // Clear's confirmation: what clearing does, an optional reason, and whether
+  // to tell the agent. Esc cancels; submit in the reason box confirms.
+  clearBar(t, r, unsent) {
+    const notes = Boolean(this.notesText(r));
+    const kept = [unsent && `${unsent} unsent answer${unsent === 1 ? "" : "s"}`, notes && "unsent notes"].filter(Boolean).join(" and ");
+    const tell = Boolean(this.clearing?.tell);
+    const cancel = (cx) => {
+      this.clearing = null;
+      this.clearReason?.release();
+      cx.notify();
+    };
+    return v_flex()
+      .id("q-clear-bar")
+      .gap(8)
+      .p(10)
+      .rounded(8)
+      .border_1()
+      .border_color(t.accent)
+      .bg(t.background)
+      .on_key_down((e, cx) => {
+        if (e.keystroke !== "escape") return;
+        cx.stop_propagation();
+        cancel(cx);
+      })
+      .child(div().text_size(12.5).font_semibold().child("Clear this round?"))
+      .child(
+        div()
+          .text_size(12)
+          .text_color(t.muted)
+          .child(
+            `It leaves the agent's panel and moves to Earlier rounds${kept ? `; its ${kept} stay there (Copy / Re-push)` : ""}. ` +
+              (tell ? "The agent gets a message that you cleared it, with the reason if you give one." : "The agent isn't told (right after a /rewind, say, when the round is left over)."),
+          ),
+      )
+      .child(Textarea.new(this.clearReason).w_full().px(10).py(6).rounded(7).border_1().border_color(t.input).bg(t.surface).text_size(12.5).text_color(t.foreground))
+      .child(
+        h_flex()
+          .items_center()
+          .gap(6)
+          .child(
+            h_flex()
+              .id("q-clear-tell")
+              .flex_1()
+              .min_w(0)
+              .gap(6)
+              .items_center()
+              .text_size(12)
+              .cursor_pointer()
+              .on_click((_e, cx) => {
+                this.clearing = { ...this.clearing, tell: !tell };
+                cx.notify();
+              })
+              .child(
+                div()
+                  .flex_none()
+                  .size(14)
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .rounded(4)
+                  .border_1()
+                  .border_color(tell ? t.accent : t.input)
+                  .bg(tell ? t.accent : t.background)
+                  .text_color(t.accent_foreground)
+                  .text_size(10)
+                  .child(tell ? "✓" : ""),
+              )
+              .child(div().child("Send to the agent")),
+          )
+          .child(this.smallButton(t, "q-clear-cancel", "Cancel", cancel, "Keep the round (Esc)"))
+          .child(
+            h_flex()
+              .id("q-clear-confirm")
+              .flex_none()
+              .h(26)
+              .px(10)
+              .items_center()
+              .rounded(7)
+              .bg(t.solid)
+              .text_color(t.solid_foreground)
+              .text_size(11.5)
+              .font_medium()
+              .cursor_pointer()
+              .hover((s) => s.opacity(0.88))
+              .on_click((_e, cx) => {
+                this.clearRound(cx, r);
+                cx.notify();
+              })
+              .child(tell ? "Clear and tell" : "Clear"),
           ),
       );
   }
@@ -1031,7 +1189,9 @@ export default class Questions extends View {
           el
             .cursor_pointer()
             .hover((s) => s.bg(t.hover))
-            .on_click((_e, cx) => {
+            .on_mouse_down("left", (e) => this.press(e, `opt-${key}-${i}`))
+            .on_mouse_up("left", (e, cx) => {
+              if (!this.plainClick(e, `opt-${key}-${i}`)) return;
               this.choose(round, q.id, o.label);
               cx.notify();
             }),
@@ -1060,10 +1220,10 @@ export default class Questions extends View {
           h_flex()
             .gap(6)
             .items_center()
-            .child(div().min_w(0).text_size(12.5).font_medium().child(o.label))
+            .child(div().min_w(0).text_size(12.5).font_medium().child(selectable(`q-opt-label-${key}-${i}`, o.label)))
             .when(o.label === rec, (el) => el.child(div().flex_none().px(6).rounded(9).border_1().border_color(t.accent).text_color(t.accent).text_size(10).child("recommended"))),
         );
-      if (o.desc) text.child(div().text_size(12).text_color(t.muted).child(TextView.markdown(`q-opt-desc-${key}-${i}`, o.desc).selectable(true)));
+      if (o.desc) text.child(div().text_size(12).text_color(t.muted).child(selectable(`q-opt-desc-${key}-${i}`, o.desc)));
       row.child(text);
       // Shown on the hovered (or picked) option; kept in place, just invisible,
       // on the rest so rows don't shift as the pointer moves.
@@ -1124,11 +1284,12 @@ export default class Questions extends View {
       .when(Boolean(onCollapse), (el) =>
         el
           .cursor_pointer()
-          .on_click((_e, cx) => onCollapse(cx))
+          .on_mouse_down("left", (e) => this.press(e, `title-${key}`))
+          .on_mouse_up("left", (e, cx) => this.plainClick(e, `title-${key}`) && onCollapse(cx))
           .child(div().flex_none().text_size(11).text_color(t.dim).child("▾")),
       )
       .child(this.idBadge(t, q))
-      .child(div().flex_1().min_w(0).font_semibold().child(q.title ?? ""))
+      .child(div().flex_1().min_w(0).font_semibold().child(selectable(`q-title-text-${key}`, q.title ?? "")))
       .when(live && !fork, (el) => el.child(this.smallButton(t, `q-discuss-${key}`, starting ? "Starting…" : "Discuss", (cx) => this.discuss(cx, round, q), "Talk it through in a fork of the agent's session, in a floating window over this tab")))
       .child(this.chip(t, a));
 
@@ -1143,7 +1304,7 @@ export default class Questions extends View {
       .when(Boolean(a.sent), (el) => el.opacity(0.75))
       .child(title);
 
-    if (q.body) card.child(div().text_size(12.5).text_color(t.muted).child(TextView.markdown(`q-body-${key}`, q.body).selectable(true)));
+    if (q.body) card.child(div().text_size(12.5).text_color(t.muted).child(selectable(`q-body-${key}`, q.body)));
 
     if (q.options?.length) card.child(this.optionsList(t, round, q, a, key, live));
 
@@ -1163,7 +1324,7 @@ export default class Questions extends View {
             .min_w(0)
             .gap(3)
             .child(div().text_size(10.5).font_semibold().text_color(accepted ? t.accent : t.dim).child(accepted ? "RECOMMENDED · ACCEPTED" : "RECOMMENDED"))
-            .child(div().text_size(12.5).child(TextView.markdown(`q-rec-${key}`, q.recommended).selectable(true)))
+            .child(div().text_size(12.5).child(selectable(`q-rec-${key}`, q.recommended)))
             .when(accepted && canToggle, (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Anything you type below goes with it as a note (sent as \"yes. …\")."))),
         );
       // Explain and Accept: a pair of equal-height buttons at the box's top right.
@@ -1185,9 +1346,22 @@ export default class Questions extends View {
     } else {
       // The picked option already shows above; only its note is left to show.
       const shown = a.choice && q.options?.length ? (a.text ?? "").trim() : answered(a) ? answerText(a) : "";
-      if (shown) card.child(div().px(10).py(8).rounded(8).bg(t.surface).text_size(12.5).child(shown));
+      if (shown) card.child(div().px(10).py(8).rounded(8).bg(t.surface).text_size(12.5).child(selectable(`q-answer-${key}`, typed(shown))));
     }
     return this.withForkRow(t, card, q, key, fork);
+  }
+
+  // Rows that hold selectable text act on a plain click only: a drag or a
+  // double-click selects text in them without picking or folding too. `press`
+  // records a single press; `plainClick` says whether the release ends it in place.
+  press(e, key) {
+    this.pressed = e.click_count === 1 ? { key, x: e.position.x, y: e.position.y } : null;
+  }
+
+  plainClick(e, key) {
+    const p = this.pressed;
+    this.pressed = null;
+    return p?.key === key && Math.abs(e.position.x - p.x) <= 3 && Math.abs(e.position.y - p.y) <= 3;
   }
 
   acceptButton(t, round, q, key, accepted) {
@@ -1249,7 +1423,20 @@ export default class Questions extends View {
       .bg(t.background)
       .child(div().font_semibold().child("Notes"));
     for (const [i, n] of (round.sentNotes ?? []).entries())
-      card.child(div().id(`q-sent-note-${round.id}-${i}`).px(10).py(8).rounded(8).bg(t.surface).text_size(12.5).opacity(0.75).child(`✓ ${n}`));
+      card.child(
+        h_flex()
+          .id(`q-sent-note-${round.id}-${i}`)
+          .items_start()
+          .gap(6)
+          .px(10)
+          .py(8)
+          .rounded(8)
+          .bg(t.surface)
+          .text_size(12.5)
+          .opacity(0.75)
+          .child(div().flex_none().child("✓"))
+          .child(div().flex_1().min_w(0).child(selectable(`q-sent-note-text-${round.id}-${i}`, typed(n)))),
+      );
     if (input && !readonly) card.child(Textarea.new(input).w_full().px(10).py(8).rounded(8).border_1().border_color(t.input).bg(t.surface).text_size(12.5).text_color(t.foreground));
     return card;
   }
