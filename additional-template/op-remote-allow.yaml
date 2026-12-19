@@ -2,7 +2,9 @@
 # Keyed by the name given to `op-remote serve --host` (the SSH alias). Per host,
 # a list of whole items (op://vault/item or op://vault/item/*) or single fields
 # (op://vault/item/[section/]field), optionally as {ref, label}: the label is
-# shown next to the item in the approval dialog. No vault-wide wildcards.
+# shown next to the item in the approval dialog. `- tag: T` allows every
+# Document item tagged T (for `op-remote documents --tag T`, e.g.
+# kube-config-pull.py --use-op-remote). No vault-wide wildcards.
 # Names compare case-insensitively; list IDs if the remote uses IDs.
 # A new host needs a serve restart; entry changes apply on the next request.
 #
@@ -11,3 +13,4 @@
 #   - ref: op://Work/kubernetes-staging/*
 #     label: Staging cluster
 #   - "op://Work/postgres/password"
+#   - tag: k8s/kubeconfig

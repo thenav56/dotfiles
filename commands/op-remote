@@ -24,11 +24,13 @@ Mac (1Password + Touch ID):
   allowlist: ~/.config/op-remote/allow.yaml, per --host name a list of whole
   items (op://vault/item or op://vault/item/*) or single fields
   (op://vault/item/[section/]field), each optionally with a label for the
-  approval dialog:
+  approval dialog, and `tag:` entries allowing every Document item with that
+  tag (for `op-remote documents`):
       devbox:
         - op://Work/aws-nav/*
         - ref: op://Work/kubernetes-staging/*
           label: Staging cluster
+        - tag: k8s/kubeconfig
   The 1Password account is the Mac's: op's default, or OP_ACCOUNT in serve's
   environment. The remote cannot choose it.
 
@@ -36,6 +38,9 @@ Remote (any shell on a host serve forwards to; the remote's own op is left
 untouched):
   op-remote run [--env-file FILE]... [--no-masking] [--] CMD [ARG]...
   op-remote read [-n] [-o FILE [--force]] op://vault/item/field
+  op-remote documents --tag TAG
+      every Document item with TAG, printed as JSON:
+      [{"title", "vault", "id", "ok", "content_base64"}, ...]
   Differences from op run: only --env-file references are looked up (op://
   values already in the environment pass through as-is); output is never
   masked; env-file values override the environment.
@@ -76,6 +81,9 @@ SERVICE_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 # 40 chars keeps STATE/<host>.sock well inside macOS's 104-byte socket path limit.
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
 QUERY_RE = re.compile(r"^[A-Za-z0-9=&_-]{1,128}$")
+TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._/:-]{0,99}$")
+MAX_DOCUMENTS = 100
+DOCUMENTS_TIMEOUT = 300  # seconds for listing + downloading (incl. Touch ID)
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 REMOTE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,200}$")
 
@@ -147,6 +155,10 @@ def allow_key(parts):
     return tuple(p.lower() for p in parts)
 
 
+def tag_key(tag):
+    return (None, "tag", tag.lower())  # cannot collide with an op:// key (no None there)
+
+
 def match_allow(allowed, ref):
     """The allowlist entry covering ref, as (key, label), or None."""
     parts = parse_ref(ref)
@@ -174,6 +186,11 @@ def load_allow():
 def _parse_entry(entry):
     """(allow key, label) for one allowlist entry, or None."""
     label = ""
+    if isinstance(entry, dict) and set(entry) == {"tag"}:
+        tag = entry["tag"]
+        if not isinstance(tag, str) or not TAG_RE.match(tag):
+            return None
+        return tag_key(tag), ""
     if isinstance(entry, dict):
         if set(entry) - {"ref", "label"}:
             return None
@@ -229,7 +246,7 @@ def _parse_allow():
             parsed = _parse_entry(entry)
             if not parsed:
                 log("allowlist: skipped %s entry %r (expected op://vault/item, op://vault/item/*, "
-                    "op://vault/item/[section/]field, or {ref: ..., label: ...})" % (host, entry), "⚠️ ", "warn")
+                    "op://vault/item/[section/]field, {ref: ..., label: ...} or {tag: ...})" % (host, entry), "⚠️ ", "warn")
                 continue
             keys[parsed[0]] = parsed[1]
     return allow
@@ -340,12 +357,9 @@ def table(headers, rows):
     return "\n".join([line(headers), "   ".join("─" * w for w in widths)] + [line(r) for r in rows])
 
 
-def approve(host, refs, purpose, labels, cwd, item_labels):
-    """Show the approval dialog; True only for an explicit Allow. Columns the
-    Mac vouches for come first; the remote's variable names come last and are
+def secrets_table(host, refs, labels, item_labels):
+    """Columns the Mac vouches for first; the remote's variable names last,
     marked as its claim."""
-    import subprocess
-
     rows = []
     for r in refs:
         vault, item, field = ref_columns(r)
@@ -355,15 +369,21 @@ def approve(host, refs, purpose, labels, cwd, item_labels):
     headers = ["VAULT", "ITEM", "FIELD", "VARIABLE (per %s)" % host]
     if not any(r[3] for r in rows):
         headers, rows = headers[:3], [r[:3] for r in rows]
-    n = len(refs)
+    return table(headers, rows)
+
+
+def approve(host, title, purpose, cwd, table_heading, table_text):
+    """Show the approval dialog; True only for an explicit Allow."""
+    import subprocess
+
     dialog = {
-        "title": "%s asks for %s from 1Password" % (host, plural(n, "secret")),
+        "title": title,
         "info": "Allow, then confirm with Touch ID. Deny is the default; no answer in %ds counts as Deny."
                 % APPROVAL_TIMEOUT,
         "command_heading": "COMMAND (as reported by %s)" % host,
         "command": ("%s\n$ %s" % (cwd, purpose) if cwd else "$ %s" % purpose) if purpose else "-",
-        "table_heading": "SECRETS",
-        "table": table(headers, rows),
+        "table_heading": table_heading,
+        "table": table_text,
     }
     with tempfile.TemporaryDirectory(prefix="op-remote.") as d:  # 0700
         path = os.path.join(d, "dialog.json")
@@ -393,7 +413,7 @@ def find_op():
 CTTY_HELPER = "import fcntl,os,sys,termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execv(sys.argv[1], sys.argv[1:])"
 
 
-def run_in_pty(argv, timeout):
+def run_in_pty(argv, timeout, helper=CTTY_HELPER):
     """Run argv on a fresh pseudo-terminal (its own session) and return
     (exit code, output). A terminal on every stdio stream makes 1Password treat
     each lookup as a new interactive session, so it asks for Touch ID instead of
@@ -408,7 +428,7 @@ def run_in_pty(argv, timeout):
         attrs = termios.tcgetattr(slave)
         attrs[1] &= ~termios.OPOST  # no \n -> \r\n rewriting of the output
         termios.tcsetattr(slave, termios.TCSANOW, attrs)
-        proc = subprocess.Popen([sys.executable, "-I", "-c", CTTY_HELPER] + argv,
+        proc = subprocess.Popen([sys.executable, "-I", "-c", helper] + argv,
                                 stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     except BaseException:
         os.close(master)
@@ -433,7 +453,7 @@ def run_in_pty(argv, timeout):
             out += chunk
     finally:
         os.close(master)
-    return proc.wait(), out.decode("utf-8", "replace")
+    return proc.wait(), bytes(out)
 
 
 def lookup(refs):
@@ -448,7 +468,8 @@ def lookup(refs):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(template)
-        code, out = run_in_pty([find_op(), "inject", "--in-file", path], LOOKUP_TIMEOUT)
+        code, raw = run_in_pty([find_op(), "inject", "--in-file", path], LOOKUP_TIMEOUT)
+    out = raw.decode("utf-8", "replace")
     if code != 0:
         # Only op's own [ERROR] lines go back: they name references, not values.
         errors = [l.strip() for l in out.splitlines() if "[ERROR]" in l]
@@ -461,6 +482,54 @@ def lookup(refs):
             raise Refused("could not read op inject output")
         values[ref] = out[start + len(marks[i]) + 1:end]
     return values
+
+
+# Runs as the session leader on the pseudo-terminal: lists the tagged Document
+# items and downloads each, all in this one terminal session, so 1Password
+# asks for Touch ID once. stdin/stderr stay on the terminal; op's stdout is
+# captured in memory (never written to disk) and the result is printed as
+# JSON between the markers given in argv.
+DOCUMENTS_HELPER = r"""
+import base64, fcntl, json, os, subprocess, sys, termios
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+op, tag, mark, limit = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+result = {"error": None, "documents": []}
+r = subprocess.run([op, "item", "list", "--categories", "Document", "--tags", tag, "--format", "json"],
+                   stdout=subprocess.PIPE)
+if r.returncode != 0:
+    result["error"] = "op item list failed (exit %d)" % r.returncode
+else:
+    items = json.loads(r.stdout or b"[]")
+    if len(items) > limit:
+        result["error"] = "%d documents carry this tag; the limit is %d" % (len(items), limit)
+        items = []
+    for it in items:
+        g = subprocess.run([op, "document", "get", it["id"]], stdout=subprocess.PIPE)
+        result["documents"].append({
+            "id": it["id"], "title": it.get("title", ""), "vault": (it.get("vault") or {}).get("name", ""),
+            "ok": g.returncode == 0,
+            "content_base64": base64.b64encode(g.stdout).decode() if g.returncode == 0 else "",
+        })
+sys.stdout.write("\n" + mark + json.dumps(result) + mark + "\n")
+sys.stdout.flush()
+"""
+
+
+def fetch_documents(tag):
+    """All Document items tagged `tag`, downloaded in one 1Password session."""
+    mark = "@@op-remote-%s@@" % secrets.token_hex(16)
+    code, raw = run_in_pty([find_op(), tag, mark, str(MAX_DOCUMENTS)], DOCUMENTS_TIMEOUT, DOCUMENTS_HELPER)
+    out = raw.decode("utf-8", "replace")
+    start = out.find(mark)
+    end = out.find(mark, start + len(mark)) if start >= 0 else -1
+    if code != 0 or start < 0 or end < 0:
+        errors = [l.strip() for l in out.splitlines() if "[ERROR]" in l]
+        raise Refused(clean(errors[-1], 300) if errors else "listing documents failed (exit %d)" % code)
+    result = json.loads(out[start + len(mark):end])
+    if result.get("error"):
+        errors = [l.strip() for l in out[:start].splitlines() if "[ERROR]" in l]
+        raise Refused(clean(errors[-1] if errors else result["error"], 300))
+    return result["documents"]
 
 
 def program_of(purpose):
@@ -522,6 +591,8 @@ def serve_request(conn, host):
         req = json.loads(buf)
         if not isinstance(req, dict) or req.get("v") != PROTOCOL:
             raise Refused("protocol mismatch: update op-remote on both machines")
+        if req.get("kind") == "documents":
+            return serve_documents(req, host)
         refs = req.get("refs")
         if (not isinstance(refs, list) or not 1 <= len(refs) <= MAX_REFS
                 or not all(isinstance(r, str) for r in refs)):
@@ -552,7 +623,8 @@ def serve_request(conn, host):
             raise Refused("another request is waiting for approval on the Mac; try again")
         try:
             log("%s: waiting for your answer in the approval dialog" % host, "🙋")
-            if not approve(host, refs, purpose, labels, cwd, item_labels):
+            if not approve(host, "%s asks for %s from 1Password" % (host, plural(len(refs), "secret")),
+                           purpose, cwd, "SECRETS", secrets_table(host, refs, labels, item_labels)):
                 log("%s: denied (or no answer)" % host, "⛔", "warn")
                 raise Refused("denied on the Mac")
             log("%s: approved; 1Password may ask for Touch ID" % host, "👆")
@@ -570,6 +642,44 @@ def serve_request(conn, host):
     except Exception as e:  # never leave the remote without an answer
         log("%s: bad request (%s)" % (host, e.__class__.__name__), "❌", "err")
         return {"ok": False, "error": "bad request: %s" % e.__class__.__name__}
+
+
+def serve_documents(req, host):
+    """Every Document item carrying a tag the host is allowed (allowlist
+    `tag:` entry): one approval, then list + download in one 1Password session."""
+    tag = req.get("tag")
+    if not isinstance(tag, str) or not TAG_RE.match(tag):
+        raise Refused("bad tag: %s" % clean(tag, 100))
+    purpose = clean(req.get("purpose"), 300)
+    cwd = clean(req.get("cwd"), 200)
+    started = time.monotonic()
+    log("%s asks for all documents tagged %s for: %s" % (host, tag, program_of(purpose)), "📨")
+    if tag_key(tag) not in load_allow().get(host, {}):
+        log("%s: refused, tag %s is not in the allowlist" % (host, tag), "🚫", "err")
+        raise Refused("documents tagged %s are not allowed for %s (allowlist on the Mac: %s)" % (tag, host, CONFIG))
+    if not APPROVAL.acquire(blocking=False):
+        log("%s: refused, another request is waiting for approval" % host, "🚫", "err")
+        raise Refused("another request is waiting for approval on the Mac; try again")
+    try:
+        log("%s: waiting for your answer in the approval dialog" % host, "🙋")
+        if not approve(host, "%s asks for all 1Password documents tagged %s" % (host, tag), purpose, cwd,
+                       "DOCUMENTS", table(["CATEGORY", "TAG", "WHICH"], [["Document", tag, "every item with this tag"]])):
+            log("%s: denied (or no answer)" % host, "⛔", "warn")
+            raise Refused("denied on the Mac")
+        log("%s: approved; 1Password may ask for Touch ID" % host, "👆")
+        try:
+            documents = fetch_documents(tag)
+        except Refused as e:
+            log("%s: 1Password lookup failed: %s" % (host, e), "❌", "err")
+            raise
+    finally:
+        APPROVAL.release()
+    failed = [d for d in documents if not d.get("ok")]
+    log("%s: sent %s in %.1fs%s: %s" % (
+        host, plural(len(documents) - len(failed), "document"), time.monotonic() - started,
+        " (%d failed)" % len(failed) if failed else "",
+        ", ".join(clean(d.get("title"), 60) for d in documents) or "-"), "✅", "ok" if not failed else "warn")
+    return {"ok": True, "documents": documents}
 
 
 def sock_path(host):
@@ -991,8 +1101,12 @@ def connect_mac():
 
 
 def ask_mac(refs, purpose, labels):
+    return send_request({"v": PROTOCOL, "refs": refs, "purpose": purpose, "labels": labels,
+                         "cwd": os.getcwd()})["values"]
+
+
+def send_request(req):
     sock = connect_mac()
-    req = {"v": PROTOCOL, "refs": refs, "purpose": purpose, "labels": labels, "cwd": os.getcwd()}
     sock.settimeout(CLIENT_TIMEOUT)
     buf = b""
     try:
@@ -1014,7 +1128,7 @@ def ask_mac(refs, purpose, labels):
         die("no answer from the Mac (is `op-remote serve` running there?)")
     if not reply.get("ok"):
         die(reply.get("error") or "refused by the Mac")
-    return reply["values"]
+    return reply
 
 
 def write_secret_file(path, data, force):
@@ -1042,7 +1156,44 @@ def write_secret_file(path, data, force):
 ACCOUNT_HINT = "--account is not supported: the Mac's op account is used (OP_ACCOUNT in serve's environment)"
 
 
+def parent_command():
+    """The command line of the program that ran op-remote, skipping the uv
+    and op-remote processes in between (Linux /proc; for the approval dialog)."""
+    pid = os.getppid()
+    for _ in range(5):
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                words = [w.decode("utf-8", "replace") for w in f.read().split(b"\0") if w]
+            with open("/proc/%d/stat" % pid) as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return ""
+        if words and os.path.basename(words[0]) != "uv" and not any("op-remote" in w for w in words):
+            return shlex.join(words)
+        pid = ppid
+    return ""
+
+
 def client(sub, rest):
+    if sub == "documents":
+        tag = None
+        j = 0
+        while j < len(rest):
+            if rest[j] == "--tag" or rest[j].startswith("--tag="):
+                tag, j = take_value(rest, j, "--tag")
+            else:
+                die("documents: unsupported argument %s" % rest[j], 2)
+        if not tag:
+            die("usage: op-remote documents --tag TAG", 2)
+        if not TAG_RE.match(tag):
+            die("not a usable tag: %r" % tag, 2)
+        by = parent_command()
+        reply = send_request({"v": PROTOCOL, "kind": "documents", "tag": tag, "cwd": os.getcwd(),
+                              "purpose": "op-remote documents --tag %s%s" % (shlex.quote(tag), "   ← " + by if by else "")})
+        json.dump(reply.get("documents", []), sys.stdout)
+        sys.stdout.write("\n")
+        return 0
+
     if sub == "read":
         newline, out_file, force, ref = True, None, False, None
         j = 0
@@ -1130,7 +1281,7 @@ def main():
         hosts_cmd()
     elif args[0] == "service":
         service(args[1:])
-    elif args[0] in ("run", "read"):
+    elif args[0] in ("run", "read", "documents"):
         sys.exit(client(args[0], args[1:]))
     else:
         die("unknown command %r (see --help)" % args[0], 2)
