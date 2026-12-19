@@ -1,0 +1,1140 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyyaml"]
+# ///
+"""op-remote: `op run` / `op read` for a remote machine over SSH, with the
+secrets looked up by 1Password on this Mac.
+
+Every lookup passes three gates on the Mac: a per-host item allowlist, an
+approval dialog listing the references, and 1Password's own Touch ID prompt.
+The command itself always runs on the remote; only op:// references travel to
+the Mac and only their values travel back.
+
+Mac (1Password + Touch ID):
+  op-remote serve [--host H]... [--remote-sock PATH]
+      run the lookup service. With --host it also keeps an `ssh -N -R` forward
+      to each host: a leftover socket on the remote is removed (with a
+      warning) before connecting, a dropped link is reconnected, and the
+      remote socket is removed when serve exits. Default remote socket:
+      $HOME/.op-remote.sock on the remote.
+  op-remote service install [--host H]... [--remote-sock PATH]
+  op-remote service uninstall|restart|status
+  op-remote hosts                        ssh_config lines for each allowed host
+  allowlist: ~/.config/op-remote/allow.yaml, per --host name a list of whole
+  items (op://vault/item or op://vault/item/*) or single fields
+  (op://vault/item/[section/]field), each optionally with a label for the
+  approval dialog:
+      devbox:
+        - op://Work/aws-nav/*
+        - ref: op://Work/kubernetes-staging/*
+          label: Staging cluster
+  The 1Password account is the Mac's: op's default, or OP_ACCOUNT in serve's
+  environment. The remote cannot choose it.
+
+Remote (any shell on a host serve forwards to; the remote's own op is left
+untouched):
+  op-remote run [--env-file FILE]... [--no-masking] [--] CMD [ARG]...
+  op-remote read [-n] [-o FILE [--force]] op://vault/item/field
+  Differences from op run: only --env-file references are looked up (op://
+  values already in the environment pass through as-is); output is never
+  masked; env-file values override the environment.
+"""
+
+import json
+import os
+import re
+import secrets
+import shlex
+import signal
+import socket
+import stat
+import struct
+import sys
+import tempfile
+import threading
+import time
+
+PROTOCOL = 1
+MAX_REFS = 32
+MAX_REQUEST = 64 * 1024
+MAX_CONNECTIONS = 8  # concurrent connections per serve
+READ_DEADLINE = 10  # seconds a client has to send its whole request
+APPROVAL_TIMEOUT = 60  # seconds the dialog stays up
+LOOKUP_TIMEOUT = 120  # seconds op inject (Touch ID) may take
+CLIENT_TIMEOUT = APPROVAL_TIMEOUT + LOOKUP_TIMEOUT + 30
+
+HOME = os.path.expanduser("~")
+CONFIG = os.environ.get("OP_REMOTE_CONFIG") or os.path.join(HOME, ".config", "op-remote", "allow.yaml")
+STATE = os.environ.get("OP_REMOTE_STATE") or os.path.join(HOME, ".local", "state", "op-remote")
+REMOTE_SOCK = os.environ.get("OP_REMOTE_SOCK") or os.path.join(HOME, ".op-remote.sock")
+LABEL = "dev.dotfiles.op-remote"
+PLIST = os.path.join(HOME, "Library", "LaunchAgents", LABEL + ".plist")
+LOG = os.path.join(HOME, "Library", "Logs", "op-remote.log")
+SERVICE_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+
+# 40 chars keeps STATE/<host>.sock well inside macOS's 104-byte socket path limit.
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+QUERY_RE = re.compile(r"^[A-Za-z0-9=&_-]{1,128}$")
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+REMOTE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,200}$")
+
+
+class Refused(Exception):
+    """A request the Mac side will not serve; the message goes to the remote."""
+
+
+def die(msg, code=1):
+    print("op-remote: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def clean(value, limit):
+    """A remote-supplied string made safe to show: non-printable characters
+    (controls, escapes, bidi and other format characters, line separators)
+    become '?', and an over-long value is cut with a visible '…'."""
+    if not isinstance(value, str):
+        return ""
+    value = "".join(c if c.isprintable() else "?" for c in value)
+    return value if len(value) <= limit else value[:limit - 1] + "…"
+
+
+COLOR = sys.stderr.isatty() and not os.environ.get("NO_COLOR")
+TONES = {"ok": "32", "warn": "33", "err": "31", "info": "", "dim": "2", "head": "1"}
+
+
+def log(msg, icon="•", tone="info"):
+    """One event line: time, icon, message. Colored on a terminal; launchd's log
+    file gets plain text with a full timestamp."""
+    if COLOR:
+        stamp = "\033[2m%s\033[0m" % time.strftime("%H:%M:%S")
+        if TONES[tone]:
+            msg = "\033[%sm%s\033[0m" % (TONES[tone], msg)
+    else:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    print("%s %s %s" % (stamp, icon, msg), file=sys.stderr, flush=True)
+
+
+def plural(n, word, many=None):
+    return "%d %s" % (n, word if n == 1 else many or word + "s")
+
+
+# ---------------------------------------------------------------- references
+
+def parse_ref(ref):
+    """Return the path parts (vault, item, [section,] field) of a well-formed
+    op:// reference, else raise Refused.
+
+    The references go into an `op inject` template on the Mac and into the
+    approval dialog, so anything that could change their meaning there is
+    refused: braces (template syntax), `$` and backticks (op expands
+    variables in references from the Mac's environment), and any
+    non-printable character (controls, bidi/format characters, separators)."""
+    if not isinstance(ref, str) or not ref.startswith("op://") or len(ref) > 512:
+        raise Refused("not an op:// reference: %s" % clean(ref, 120))
+    if any(c in "{}$`" or not c.isprintable() for c in ref):
+        raise Refused("reference contains a forbidden character: %s" % clean(ref, 120))
+    path, _, query = ref[len("op://"):].partition("?")
+    if query and not QUERY_RE.match(query):
+        raise Refused("unsupported reference query: %s" % ref)
+    parts = path.split("/")
+    if not 3 <= len(parts) <= 4 or any(not p or p != p.strip() for p in parts):
+        raise Refused("expected op://vault/item/[section/]field: %s" % ref)
+    return parts
+
+
+def allow_key(parts):
+    return tuple(p.lower() for p in parts)
+
+
+def match_allow(allowed, ref):
+    """The allowlist entry covering ref, as (key, label), or None."""
+    parts = parse_ref(ref)
+    for key in (allow_key(parts), allow_key(parts[:2])):
+        if key in allowed:
+            return key, allowed[key]
+    return None
+
+
+_ALLOW_CACHE = [None, {}]  # (mtime, size) of the file last parsed, its result
+
+
+def load_allow():
+    """The allowlist, reparsed (and its warnings logged) only when the file changes."""
+    try:
+        st = os.stat(CONFIG)
+        stamp = (st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        stamp = None
+    if stamp is None or stamp != _ALLOW_CACHE[0]:
+        _ALLOW_CACHE[:] = [stamp, _parse_allow()]
+    return _ALLOW_CACHE[1]
+
+
+def _parse_entry(entry):
+    """(allow key, label) for one allowlist entry, or None."""
+    label = ""
+    if isinstance(entry, dict):
+        if set(entry) - {"ref", "label"}:
+            return None
+        label = entry.get("label") or ""
+        if not isinstance(label, str):
+            return None
+        entry = entry.get("ref")
+    if not isinstance(entry, str) or not entry.startswith("op://"):
+        return None
+    whole = entry.endswith("/*")  # op://vault/item/* is the whole item
+    body = entry[len("op://"):-2] if whole else entry[len("op://"):].rstrip("/")
+    if any(c in "{}$`?*" or not c.isprintable() for c in body):
+        return None
+    parts = body.split("/")
+    if (len(parts) != 2 if whole else not 2 <= len(parts) <= 4) or any(not p or p != p.strip() for p in parts):
+        return None
+    return allow_key(parts), clean(label.strip(), 60)
+
+
+def _parse_allow():
+    """{host: {allow key: label}} from the allowlist YAML. Entries that do not
+    fit are logged and skipped, so a mistake can only grant less, never more."""
+    import yaml
+
+    try:
+        with open(CONFIG) as f:
+            data = yaml.safe_load(f)
+    except FileNotFoundError:
+        return {}
+    except yaml.YAMLError as e:
+        log("allowlist %s is not valid YAML, nothing allowed: %s" % (CONFIG, e), "⚠️ ", "warn")
+        return {}
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        log("allowlist %s must map SSH hosts to lists, nothing allowed" % CONFIG, "⚠️ ", "warn")
+        return {}
+    allow, seen = {}, set()
+    for host, entries in data.items():
+        if not isinstance(host, str) or not HOST_RE.match(host):
+            log("allowlist: skipped host %r (not an SSH host alias of up to 40 characters)" % (host,), "⚠️ ", "warn")
+            continue
+        if host.lower() in seen:
+            # Socket files are named after hosts and macOS paths ignore case.
+            log("allowlist: skipped host %s (differs from another host only in case)" % host, "⚠️ ", "warn")
+            continue
+        seen.add(host.lower())
+        if not isinstance(entries, list):
+            log("allowlist: skipped host %s (expected a list of op:// entries)" % host, "⚠️ ", "warn")
+            continue
+        keys = allow.setdefault(host, {})
+        for entry in entries:
+            parsed = _parse_entry(entry)
+            if not parsed:
+                log("allowlist: skipped %s entry %r (expected op://vault/item, op://vault/item/*, "
+                    "op://vault/item/[section/]field, or {ref: ..., label: ...})" % (host, entry), "⚠️ ", "warn")
+                continue
+            keys[parsed[0]] = parsed[1]
+    return allow
+
+
+# ---------------------------------------------------------------- Mac side
+
+def peer_uid(conn):
+    """The connecting process's uid, or None when it cannot be read (refused)."""
+    try:
+        if sys.platform == "darwin":
+            # LOCAL_PEERCRED (SOL_LOCAL=0, opt 1) -> struct xucred; cr_uid at offset 4.
+            data = conn.getsockopt(0, 1, 76)
+            return struct.unpack_from("I", data, 4)[0]
+        data = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        return struct.unpack("3i", data)[1]
+    except OSError:
+        return None
+
+
+# A native NSAlert (JavaScript for Automation): the command and a table of the
+# secrets in monospaced, scrollable blocks, sized to the content. The dialog
+# data is read from a private file named in argv. Return is Deny.
+DIALOG_JXA = r"""
+ObjC.import('Cocoa');
+function run(argv) {
+  const raw = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);
+  const d = JSON.parse(raw.js);
+  const app = $.NSApplication.sharedApplication;
+  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
+  const alert = $.NSAlert.alloc.init;
+  alert.alertStyle = $.NSAlertStyleWarning;
+  const icon = $.NSImage.imageWithSystemSymbolNameAccessibilityDescription('lock.shield', 'op-remote');
+  if (icon && !icon.isNil()) {
+    const big = icon.imageWithSymbolConfiguration($.NSImageSymbolConfiguration.configurationWithPointSizeWeight(40, 0));
+    alert.icon = (big && !big.isNil()) ? big : icon;
+  }
+  alert.messageText = d.title;
+  alert.informativeText = d.info;
+  const deny = alert.addButtonWithTitle('Deny');
+  const allow = alert.addButtonWithTitle('Allow');
+  deny.keyEquivalent = '\r';
+  allow.keyEquivalent = '';
+
+  const font = $.NSFont.monospacedSystemFontOfSizeWeight(12, 0);
+  const attrs = $.NSDictionary.dictionaryWithObjectForKey(font, $.NSFontAttributeName);
+  const MAXW = 1200, PAD = 40, GAP = 6, SECTION = 14;
+  const sizes = [d.command, d.table].map(t => $(t).sizeWithAttributes(attrs));
+  const w = Math.min(Math.max(sizes[0].width + PAD, sizes[1].width + PAD, 520), MAXW);
+
+  function heading(text) {
+    const f = $.NSTextField.labelWithString(text);
+    f.font = $.NSFont.boldSystemFontOfSize(11);
+    f.textColor = $.NSColor.secondaryLabelColor;
+    f.sizeToFit;
+    return f;
+  }
+  function block(text, size, maxH) {
+    const h = Math.min(size.height + 20, maxH);
+    const scroll = $.NSScrollView.alloc.initWithFrame($.NSMakeRect(0, 0, w, h));
+    scroll.hasVerticalScroller = size.height + 20 > maxH;
+    scroll.hasHorizontalScroller = size.width + PAD > MAXW;
+    scroll.borderType = $.NSBezelBorder;
+    const tv = $.NSTextView.alloc.initWithFrame($.NSMakeRect(0, 0, w, h));
+    tv.editable = false;
+    tv.selectable = true;
+    tv.drawsBackground = false;
+    tv.textContainerInset = $.NSMakeSize(8, 8);
+    tv.horizontallyResizable = true;
+    tv.textContainer.widthTracksTextView = false;
+    tv.textContainer.containerSize = $.NSMakeSize(100000, 100000);
+    tv.font = font;
+    tv.string = text;
+    scroll.documentView = tv;
+    return scroll;
+  }
+  const parts = [heading(d.command_heading), block(d.command, sizes[0], 120),
+                 heading(d.table_heading), block(d.table, sizes[1], 320)];
+  const gaps = [GAP, SECTION, GAP, 0];
+  const total = parts.reduce((sum, v, i) => sum + v.frame.size.height + gaps[i], 0);
+  const box = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, w, total));
+  let y = total;  // AppKit's origin is bottom-left: place from the top down
+  parts.forEach((v, i) => {
+    y -= v.frame.size.height;
+    v.setFrameOrigin($.NSMakePoint(0, y));
+    box.addSubview(v);
+    y -= gaps[i];
+  });
+  alert.accessoryView = box;
+  alert.layout;
+  alert.window.level = $.NSFloatingWindowLevel;
+  app.activateIgnoringOtherApps(true);
+  return alert.runModal == $.NSAlertSecondButtonReturn ? 'allow' : 'deny';
+}
+"""
+
+
+def ref_columns(ref):
+    path, _, query = ref[len("op://"):].partition("?")
+    parts = path.split("/")
+    field = "/".join(parts[2:]) + ("?" + query if query else "")
+    return parts[0], parts[1], field
+
+
+def table(headers, rows):
+    widths = [max(len(r[i]) for r in [headers] + rows) for i in range(len(headers))]
+    line = lambda r: "   ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip()
+    return "\n".join([line(headers), "   ".join("─" * w for w in widths)] + [line(r) for r in rows])
+
+
+def approve(host, refs, purpose, labels, cwd, item_labels):
+    """Show the approval dialog; True only for an explicit Allow. Columns the
+    Mac vouches for come first; the remote's variable names come last and are
+    marked as its claim."""
+    import subprocess
+
+    rows = []
+    for r in refs:
+        vault, item, field = ref_columns(r)
+        if item_labels.get(r):
+            item = "%s (%s)" % (item_labels[r], item)
+        rows.append([vault, item, field, labels.get(r, "")])
+    headers = ["VAULT", "ITEM", "FIELD", "VARIABLE (per %s)" % host]
+    if not any(r[3] for r in rows):
+        headers, rows = headers[:3], [r[:3] for r in rows]
+    n = len(refs)
+    dialog = {
+        "title": "%s asks for %s from 1Password" % (host, plural(n, "secret")),
+        "info": "Allow, then confirm with Touch ID. Deny is the default; no answer in %ds counts as Deny."
+                % APPROVAL_TIMEOUT,
+        "command_heading": "COMMAND (as reported by %s)" % host,
+        "command": ("%s\n$ %s" % (cwd, purpose) if cwd else "$ %s" % purpose) if purpose else "-",
+        "table_heading": "SECRETS",
+        "table": table(headers, rows),
+    }
+    with tempfile.TemporaryDirectory(prefix="op-remote.") as d:  # 0700
+        path = os.path.join(d, "dialog.json")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(dialog, f)
+        try:
+            out = subprocess.run(["osascript", "-l", "JavaScript", "-e", DIALOG_JXA, path],
+                                 capture_output=True, text=True, timeout=APPROVAL_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            return False  # on timeout subprocess.run has killed the dialog
+    return out.stdout.strip() == "allow"
+
+
+def find_op():
+    import shutil
+
+    op = shutil.which("op", path=os.environ.get("PATH", "") + ":" + SERVICE_PATH)
+    if not op:
+        raise Refused("op CLI not found on the Mac")
+    return op
+
+
+# Runs in the child between fork and exec, in a fresh single-threaded Python:
+# make the pseudo-terminal (already stdin/stdout/stderr, new session) the
+# controlling terminal, then become op.
+CTTY_HELPER = "import fcntl,os,sys,termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execv(sys.argv[1], sys.argv[1:])"
+
+
+def run_in_pty(argv, timeout):
+    """Run argv on a fresh pseudo-terminal (its own session) and return
+    (exit code, output). A terminal on every stdio stream makes 1Password treat
+    each lookup as a new interactive session, so it asks for Touch ID instead of
+    reusing an earlier approval. The child is started by subprocess (no Python
+    runs after fork in this multi-threaded process)."""
+    import select
+    import subprocess
+    import termios
+
+    master, slave = os.openpty()
+    try:
+        attrs = termios.tcgetattr(slave)
+        attrs[1] &= ~termios.OPOST  # no \n -> \r\n rewriting of the output
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        proc = subprocess.Popen([sys.executable, "-I", "-c", CTTY_HELPER] + argv,
+                                stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+    except BaseException:
+        os.close(master)
+        raise
+    finally:
+        os.close(slave)
+    out = bytearray()
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([master], [], [], left)[0]:
+                proc.kill()
+                proc.wait()
+                raise Refused("timed out waiting for 1Password on the Mac")
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:  # EIO: the child closed the terminal
+                break
+            if not chunk:
+                break
+            out += chunk
+    finally:
+        os.close(master)
+    return proc.wait(), out.decode("utf-8", "replace")
+
+
+def lookup(refs):
+    """Resolve refs with a single `op inject` (one Touch ID prompt). Each value
+    sits between random markers so it can be cut out of the output exactly,
+    whatever it contains and whatever else op prints."""
+    nonce = secrets.token_hex(16)
+    marks = ["@@op-remote-%s-%d@@" % (nonce, i) for i in range(len(refs) + 1)]
+    template = "".join("%s\n{{ %s }}\n" % (marks[i], r) for i, r in enumerate(refs)) + marks[-1] + "\n"
+    with tempfile.TemporaryDirectory(prefix="op-remote.") as d:  # 0700
+        path = os.path.join(d, "template")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(template)
+        code, out = run_in_pty([find_op(), "inject", "--in-file", path], LOOKUP_TIMEOUT)
+    if code != 0:
+        # Only op's own [ERROR] lines go back: they name references, not values.
+        errors = [l.strip() for l in out.splitlines() if "[ERROR]" in l]
+        raise Refused(clean(errors[-1], 300) if errors else "op inject failed (exit %d)" % code)
+    values = {}
+    for i, ref in enumerate(refs):
+        start = out.find(marks[i] + "\n")
+        end = out.find("\n" + marks[i + 1], start) if start >= 0 else -1
+        if start < 0 or end < 0:
+            raise Refused("could not read op inject output")
+        values[ref] = out[start + len(marks[i]) + 1:end]
+    return values
+
+
+def program_of(purpose):
+    """What the log records of a remote command: the program, not its
+    arguments (which may carry tokens of their own)."""
+    try:
+        words = shlex.split(purpose)
+    except ValueError:
+        return "?"
+    if words[:3] == ["op", "run", "--"] and len(words) > 3:
+        extra = len(words) - 4
+        return "op run -- %s%s" % (words[3], " (+%s)" % plural(extra, "arg") if extra else "")
+    return " ".join(words[:2]) or "-"
+
+
+APPROVAL = threading.Lock()  # one dialog + Touch ID at a time; others are refused
+CONNECTIONS = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+
+def read_request(conn):
+    """The request line, read under one overall deadline."""
+    deadline = time.monotonic() + READ_DEADLINE
+    buf = b""
+    while not buf.endswith(b"\n"):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise Refused("request not received in time")
+        conn.settimeout(left)
+        chunk = conn.recv(4096)
+        if not chunk:
+            return None  # a liveness probe, or the client went away
+        buf += chunk
+        if len(buf) > MAX_REQUEST:
+            raise Refused("request too large")
+    return buf
+
+
+def handle(conn, host):
+    try:
+        with conn:
+            reply = serve_request(conn, host)
+            if reply is not None:
+                try:
+                    conn.settimeout(10)
+                    conn.sendall(json.dumps(reply).encode() + b"\n")
+                except OSError:
+                    pass
+    finally:
+        CONNECTIONS.release()
+
+
+def serve_request(conn, host):
+    try:
+        if peer_uid(conn) != os.getuid():
+            raise Refused("connection from another user")
+        buf = read_request(conn)
+        if buf is None:
+            return None
+        req = json.loads(buf)
+        if not isinstance(req, dict) or req.get("v") != PROTOCOL:
+            raise Refused("protocol mismatch: update op-remote on both machines")
+        refs = req.get("refs")
+        if (not isinstance(refs, list) or not 1 <= len(refs) <= MAX_REFS
+                or not all(isinstance(r, str) for r in refs)):
+            raise Refused("expected 1-%d references" % MAX_REFS)
+        refs = sorted(set(refs), key=refs.index)
+        for ref in refs:
+            parse_ref(ref)  # validated before anything is logged or shown
+        # Display-only details from the remote: shown in the dialog as its claims.
+        purpose = clean(req.get("purpose"), 300)
+        cwd = clean(req.get("cwd"), 200)
+        raw_labels = req.get("labels") if isinstance(req.get("labels"), dict) else {}
+        labels = {r: clean(raw_labels.get(r), 60) for r in refs}
+
+        started = time.monotonic()
+        log("%s asks for %s (%s) for: %s" % (host, plural(len(refs), "secret"),
+                                            ", ".join(labels[r] or r for r in refs), program_of(purpose)), "📨")
+        allowed = load_allow().get(host, {})
+        item_labels = {}
+        for ref in refs:
+            found = match_allow(allowed, ref)
+            if not found:
+                log("%s: refused, %s is not in the allowlist" % (host, ref), "🚫", "err")
+                raise Refused("%s is not allowed for %s (allowlist on the Mac: %s)" % (ref, host, CONFIG))
+            item_labels[ref] = found[1]
+
+        if not APPROVAL.acquire(blocking=False):
+            log("%s: refused, another request is waiting for approval" % host, "🚫", "err")
+            raise Refused("another request is waiting for approval on the Mac; try again")
+        try:
+            log("%s: waiting for your answer in the approval dialog" % host, "🙋")
+            if not approve(host, refs, purpose, labels, cwd, item_labels):
+                log("%s: denied (or no answer)" % host, "⛔", "warn")
+                raise Refused("denied on the Mac")
+            log("%s: approved; 1Password may ask for Touch ID" % host, "👆")
+            try:
+                values = lookup(refs)
+            except Refused as e:
+                log("%s: 1Password lookup failed: %s" % (host, e), "❌", "err")
+                raise
+        finally:
+            APPROVAL.release()
+        log("%s: sent %s in %.1fs" % (host, plural(len(refs), "secret"), time.monotonic() - started), "✅", "ok")
+        return {"ok": True, "values": values}
+    except Refused as e:
+        return {"ok": False, "error": str(e)}
+    except Exception as e:  # never leave the remote without an answer
+        log("%s: bad request (%s)" % (host, e.__class__.__name__), "❌", "err")
+        return {"ok": False, "error": "bad request: %s" % e.__class__.__name__}
+
+
+def sock_path(host):
+    return os.path.join(STATE, host + ".sock")
+
+
+def claim_host(host):
+    """Hold a per-host lock for serve's lifetime, so two serves on this Mac
+    (e.g. the service and a terminal) cannot replace each other's sockets."""
+    import fcntl
+
+    fd = os.open(os.path.join(STATE, host + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        die("%s is already served by another op-remote serve on this Mac (op-remote service status?)" % host)
+    return fd
+
+
+def listen(host):
+    path = sock_path(host)
+    try:
+        if stat.S_ISSOCK(os.lstat(path).st_mode):
+            os.unlink(path)  # ours from an earlier run: the host lock is held
+        else:
+            die("%s exists and is not a socket" % path)
+    except FileNotFoundError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old = os.umask(0o177)
+    try:
+        srv.bind(path)
+    finally:
+        os.umask(old)
+    os.chmod(path, 0o600)
+    srv.listen(16)
+    return srv
+
+
+def accept_loop(srv, host):
+    while True:
+        try:
+            conn, _ = srv.accept()
+        except OSError as e:
+            log("%s: accept failed: %s" % (host, e), "⚠️ ", "warn")
+            time.sleep(1)
+            continue
+        if not CONNECTIONS.acquire(blocking=False):
+            conn.close()  # at the connection limit
+            continue
+        try:
+            threading.Thread(target=handle, args=(conn, host), daemon=True).start()
+        except RuntimeError:
+            CONNECTIONS.release()
+            conn.close()
+
+
+# Own connection, never a multiplexing master or client: a forward must not
+# ride on (or keep alive) a shared ControlMaster connection.
+SSH_OPTS = ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
+TUNNEL_OPTS = SSH_OPTS + ["-o", "ExitOnForwardFailure=yes",
+                          "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3"]
+STAT_INODE = 'stat -c %i "$p" 2>/dev/null || stat -f %i "$p" 2>/dev/null'
+
+
+class Tunnel:
+    """Keeps `ssh -N -R <remote socket>:<local socket> host` up for one host."""
+
+    def __init__(self, host, remote_sock):
+        self.host = host
+        self.remote_sock = remote_sock  # None: $HOME/.op-remote.sock on the remote
+        self.remote_path = None  # resolved on the remote
+        self.inode = None  # of the remote socket this tunnel created
+        self.proc = None
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+
+    def _remote(self, script, timeout):
+        import subprocess
+
+        return subprocess.run(["ssh"] + SSH_OPTS + [self.host, script], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=timeout)
+
+    def _fail(self, what, r):
+        log("%s: %s (ssh exit %d): %s" % (self.host, what, r.returncode, clean(r.stderr.strip(), 300)), "❌", "err")
+
+    def prepare(self):
+        """Resolve the remote socket path and remove a leftover socket there."""
+        script = ('p=%s; [ -n "$p" ] || p="$HOME/.op-remote.sock"; '
+                  'if [ -S "$p" ]; then rm -f -- "$p" && echo REMOVED; '
+                  'elif [ -e "$p" ] || [ -L "$p" ]; then echo NOTSOCK; fi; echo "SOCK=$p"'
+                  % shlex.quote(self.remote_sock or ""))
+        r = self._remote(script, 60)
+        found = re.search(r"^SOCK=(.*)$", r.stdout, re.M)
+        if r.returncode != 0 or not found:
+            self._fail("could not reach the host", r)
+            return False
+        if not REMOTE_PATH_RE.match(found.group(1)):
+            log("%s: unusable socket path on the remote: %s (use --remote-sock)"
+                % (self.host, clean(found.group(1), 200)), "❌", "err")
+            return False
+        self.remote_path = found.group(1)
+        self.inode = None
+        if "NOTSOCK" in r.stdout.split():
+            log("%s: %s exists on the remote and is not a socket; not touching it, not forwarding"
+                % (self.host, self.remote_path), "❌", "err")
+            return False
+        if "REMOVED" in r.stdout.split():
+            log("%s: removed a leftover socket %s on the remote (a previous session did not clean "
+                "up, or another op-remote serve forwards to this host)" % (self.host, self.remote_path), "🧹", "warn")
+        return True
+
+    def run(self):
+        import subprocess
+
+        delay = 5
+        while not self.stop.is_set():
+            log("%s: connecting" % self.host, "🔌")
+            try:
+                ready = self.prepare()
+            except (OSError, subprocess.TimeoutExpired) as e:
+                log("%s: could not reach the host: %s" % (self.host, e), "❌", "err")
+                ready = False
+            if ready:
+                with self.lock:
+                    if self.stop.is_set():
+                        return
+                    forward = "%s:%s" % (self.remote_path, sock_path(self.host))
+                    self.proc = subprocess.Popen(["ssh", "-N"] + TUNNEL_OPTS + ["-R", forward, self.host],
+                                                 stdin=subprocess.DEVNULL)
+                started = time.monotonic()
+                log("%s: forwarding %s" % (self.host, forward), "↪️ ", "dim")
+                if self.await_forward():
+                    delay = 5
+                    log("%s is ready. There, run:  op-remote run --env-file=.env -- <command>" % self.host,
+                        "✅", "ok")
+                code = self.proc.wait()
+                if self.stop.is_set():
+                    return
+                log("%s: link dropped (ssh exit %d)" % (self.host, code), "📴", "warn")
+                if time.monotonic() - started > 60:
+                    delay = 5  # it was up for a while: retry soon
+            log("%s: reconnecting in %ds" % (self.host, delay), "🔁")
+            if self.stop.wait(delay):
+                return
+            delay = min(delay * 2, 60)
+
+    def await_forward(self, timeout=60):
+        """True once ssh is up and the forwarded socket exists on the remote
+        (prepare() removed any old one, so it is this connection's). Records
+        its inode, so shutdown removes only this socket."""
+        import subprocess
+
+        script = 'p=%s; [ -S "$p" ] && %s' % (shlex.quote(self.remote_path), STAT_INODE)
+        deadline = time.monotonic() + timeout
+        wait = 3
+        while time.monotonic() < deadline:
+            if self.stop.wait(wait) or self.proc.poll() is not None:
+                return False
+            wait = 5
+            try:
+                r = self._remote(script, 20)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if r.returncode == 0 and r.stdout.strip().isdigit():
+                self.inode = r.stdout.strip()
+                return True
+        if not self.stop.is_set() and self.proc.poll() is None:
+            log("%s: ssh is running but the socket has not appeared on the remote yet" % self.host, "⚠️ ", "warn")
+        return False
+
+    def shutdown(self):
+        import subprocess
+
+        self.stop.set()
+        with self.lock:
+            proc = self.proc
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if not (self.remote_path and self.inode):
+            return
+        # Only the socket this tunnel created: a newer serve's socket stays.
+        script = ('p=%s; if [ -S "$p" ] && [ "$(%s)" = %s ]; then rm -f -- "$p" && echo REMOVED; '
+                  'elif [ -e "$p" ]; then echo KEPT; fi; true' % (shlex.quote(self.remote_path), STAT_INODE, self.inode))
+        try:
+            r = self._remote(script, 15)
+            if r.returncode == 0 and "REMOVED" in r.stdout:
+                log("%s: removed %s on the remote" % (self.host, self.remote_path), "🧹")
+            elif r.returncode == 0 and "KEPT" in r.stdout:
+                log("%s: left %s on the remote: it is not the socket this serve created" % (self.host, self.remote_path), "🧹")
+            elif r.returncode == 0:
+                pass  # already gone
+            else:
+                self._fail("could not remove %s on the remote" % self.remote_path, r)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log("%s: could not remove %s on the remote: %s" % (self.host, self.remote_path, e), "⚠️ ", "warn")
+
+
+def parse_serve_args(argv, prog):
+    import argparse
+
+    ap = argparse.ArgumentParser(prog=prog)
+    ap.add_argument("--host", action="append", default=[],
+                    help="also forward to this SSH host (repeatable; must be in the allowlist)")
+    ap.add_argument("--remote-sock",
+                    help="socket path on the remote, in a directory only you can write "
+                         "(default: $HOME/.op-remote.sock there)")
+    opts = ap.parse_args(argv)
+    for h in opts.host:
+        if not HOST_RE.match(h):
+            die("not an SSH host alias of up to 40 characters: %r" % h, 2)
+    if opts.remote_sock and not REMOTE_PATH_RE.match(opts.remote_sock):
+        die("--remote-sock must be an absolute path of letters, digits and ._/-", 2)
+    return opts
+
+
+def serve(argv):
+    opts = parse_serve_args(argv, "op-remote serve")
+    allow = load_allow()
+    hosts = opts.host or sorted(allow)
+    if not hosts:
+        die("no hosts in %s (see op-remote --help)" % CONFIG)
+    missing = [h for h in hosts if h not in allow]
+    if missing:
+        die("not in the allowlist %s: %s" % (CONFIG, ", ".join(missing)))
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    os.chmod(STATE, 0o700)
+    find_op()
+    locks = [claim_host(h) for h in hosts]  # noqa: F841 (held until exit)
+    paths = []
+    tunnels = [Tunnel(h, opts.remote_sock) for h in opts.host]
+    exiting = []
+
+    def cleanup(*_):
+        if exiting:  # a second Ctrl-C while cleaning up: give up on it
+            os._exit(1)
+        exiting.append(True)
+        if COLOR:
+            sys.stderr.write("\r")  # past the ^C the terminal echoed
+        log("stopping (Ctrl-C again to quit without cleaning up)", "🛑", "warn")
+        workers = [threading.Thread(target=t.shutdown, daemon=True) for t in tunnels]
+        for w in workers:
+            w.start()
+        deadline = time.monotonic() + 25
+        for w in workers:
+            w.join(max(deadline - time.monotonic(), 0))
+        for p in paths:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        log("stopped", "👋")
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, cleanup)
+    signal.signal(signal.SIGINT, cleanup)
+    signal.signal(signal.SIGHUP, cleanup)
+    log("op-remote serve (pid %d)" % os.getpid(), "🔐", "head")
+    log("allowlist %s: %s" % (CONFIG.replace(HOME, "~", 1), ", ".join(
+        "%s (%s)" % (h, plural(len(allow[h]), "entry", "entries")) for h in hosts)), "📋")
+    for host in hosts:
+        srv = listen(host)
+        paths.append(sock_path(host))
+        threading.Thread(target=accept_loop, args=(srv, host), daemon=True).start()
+        log("%s: listening on %s" % (host, sock_path(host).replace(HOME, "~", 1)), "👂", "dim")
+    for t in tunnels:
+        threading.Thread(target=t.run, daemon=True).start()
+    if not tunnels:
+        log("ready; waiting for forwarded connections. Use --host to forward from here, or the "
+            "RemoteForward lines from `op-remote hosts`", "✅", "ok")
+    while True:
+        signal.pause()
+
+
+def hosts_cmd():
+    hosts = sorted(load_allow())
+    if not hosts:
+        die("no hosts in %s" % CONFIG)
+    print("# ~/.ssh/config.d/<file>: set REMOTE_HOME to the remote user's home")
+    for host in hosts:
+        print("Host %s\n    RemoteForward REMOTE_HOME/.op-remote.sock %s\n" % (host, sock_path(host)))
+
+
+def service(argv):
+    import subprocess
+    from xml.sax.saxutils import escape
+
+    action = argv[0] if argv else ""
+
+    if sys.platform != "darwin":
+        die("the service runs on the Mac")
+    domain = "gui/%d" % os.getuid()
+    if action == "install":
+        import shutil
+
+        opts = parse_serve_args(argv[1:], "op-remote service install")
+        serve_args = [a for h in opts.host for a in ("--host", h)]
+        if opts.remote_sock:
+            serve_args += ["--remote-sock", opts.remote_sock]
+        script = os.path.join(HOME, ".dotfiles", "commands", "op-remote")
+        uv = shutil.which("uv", path=SERVICE_PATH)
+        if not uv:
+            die("uv not found in %s" % SERVICE_PATH)
+        plist = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>%s</string>
+  <key>ProgramArguments</key>
+  <array><string>%s</string><string>run</string><string>--quiet</string><string>--script</string><string>%s</string><string>serve</string>%s</array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>%s</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ExitTimeOut</key><integer>40</integer>
+  <key>StandardOutPath</key><string>%s</string>
+  <key>StandardErrorPath</key><string>%s</string>
+</dict>
+</plist>
+""" % (LABEL, uv, script, "".join("<string>%s</string>" % escape(a) for a in serve_args), SERVICE_PATH, LOG, LOG)
+        os.makedirs(os.path.dirname(PLIST), exist_ok=True)
+        with open(PLIST, "w") as f:
+            f.write(plist)
+        subprocess.run(["launchctl", "bootout", domain + "/" + LABEL], capture_output=True)
+        subprocess.run(["launchctl", "bootstrap", domain, PLIST], check=True)
+        print("installed %s; log: %s" % (PLIST, LOG))
+    elif action == "uninstall":
+        subprocess.run(["launchctl", "bootout", domain + "/" + LABEL], capture_output=True)
+        if os.path.exists(PLIST):
+            os.unlink(PLIST)
+        print("removed %s" % PLIST)
+    elif action == "restart":
+        subprocess.run(["launchctl", "kickstart", "-k", domain + "/" + LABEL], check=True)
+    elif action == "status":
+        r = subprocess.run(["launchctl", "print", domain + "/" + LABEL], capture_output=True, text=True)
+        state = re.search(r"^\s*state = (.*)$", r.stdout, re.M)
+        print("service: %s" % (state.group(1) if state else "not installed"))
+        print("hosts:   %s" % (", ".join(sorted(load_allow())) or "none (%s)" % CONFIG))
+    else:
+        die("usage: op-remote service install [--host H]... [--remote-sock PATH] | uninstall | restart | status", 2)
+
+
+# ---------------------------------------------------------------- remote side
+
+DQ_ESCAPES = {"n": "\n", "r": "\r", "t": "\t"}
+
+
+def parse_dotenv(path):
+    """KEY=VALUE lines. A quoted value ends at its closing quote and may be
+    followed by a comment; an unquoted value ends at ` #`."""
+    env = {}
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        die("cannot read env file %s: %s" % (path, e.strerror))
+    for n, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        key, sep, val = line.partition("=")
+        key, val = key.strip(), val.strip()
+        if not sep or not ENV_KEY_RE.match(key):
+            die("%s:%d: expected KEY=VALUE" % (path, n))
+        if val[:1] in ("'", '"'):
+            q = val[0]
+            m = re.match(r"'([^']*)'" if q == "'" else r'"((?:[^"\\]|\\.)*)"', val)
+            if not m or val[m.end():].strip()[:1] not in ("", "#"):
+                die("%s:%d: unterminated quote or text after the closing quote" % (path, n))
+            val = m.group(1)
+            if q == '"':
+                val = re.sub(r"\\(.)", lambda e: DQ_ESCAPES.get(e.group(1), e.group(1)), val)
+        else:
+            val = re.sub(r"\s+#.*$", "", val)
+        if "op://" in val and not val.startswith("op://"):
+            print("op-remote: warning: %s:%d: %s is not looked up (only values that start with op:// are)"
+                  % (path, n, key), file=sys.stderr)
+        env[key] = val
+    return env
+
+
+def take_value(args, i, flag):
+    """Value of a flag given as `--flag=V` or `--flag V`; returns (value, next index)."""
+    if "=" in args[i] and args[i].startswith("--"):
+        return args[i].split("=", 1)[1], i + 1
+    if i + 1 >= len(args):
+        die("%s needs a value" % flag, 2)
+    return args[i + 1], i + 2
+
+
+def connect_mac():
+    """Connect to the forwarded socket, refusing one that another user could
+    have put there (not ours, or in a directory others can write to)."""
+    try:
+        st = os.lstat(REMOTE_SOCK)
+        parent = os.stat(os.path.dirname(os.path.abspath(REMOTE_SOCK)))
+    except OSError as e:
+        die("no Mac at %s (%s): on the Mac run `op-remote serve --host <this host>`"
+            % (REMOTE_SOCK, e.strerror or e))
+    uid = os.getuid()
+    if not stat.S_ISSOCK(st.st_mode) or st.st_uid != uid:
+        die("%s is not a socket owned by you; refusing to use it" % REMOTE_SOCK)
+    if parent.st_uid not in (uid, 0) or parent.st_mode & 0o022:
+        die("%s is in a directory other users can write to; refusing to use it" % REMOTE_SOCK)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.connect(REMOTE_SOCK)
+    except OSError as e:
+        die("no Mac at %s (%s): on the Mac run `op-remote serve --host <this host>`"
+            % (REMOTE_SOCK, e.strerror or e))
+    return sock
+
+
+def ask_mac(refs, purpose, labels):
+    sock = connect_mac()
+    req = {"v": PROTOCOL, "refs": refs, "purpose": purpose, "labels": labels, "cwd": os.getcwd()}
+    sock.settimeout(CLIENT_TIMEOUT)
+    buf = b""
+    try:
+        sock.sendall(json.dumps(req).encode() + b"\n")
+        while not buf.endswith(b"\n"):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    except socket.timeout:
+        die("no answer from the Mac")
+    except OSError as e:
+        die("lost the Mac: %s" % (e.strerror or e))
+    finally:
+        sock.close()
+    try:
+        reply = json.loads(buf)
+    except ValueError:
+        die("no answer from the Mac (is `op-remote serve` running there?)")
+    if not reply.get("ok"):
+        die(reply.get("error") or "refused by the Mac")
+    return reply["values"]
+
+
+def write_secret_file(path, data, force):
+    """Write data to path as a new 0600 file. Without --force an existing path
+    is an error; with it the file is replaced atomically. Symlinks are never
+    followed."""
+    if not force:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            die("%s exists (use --force to replace it)" % path)
+        with os.fdopen(fd, "w") as f:
+            f.write(data)
+        return
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".op-remote.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+ACCOUNT_HINT = "--account is not supported: the Mac's op account is used (OP_ACCOUNT in serve's environment)"
+
+
+def client(sub, rest):
+    if sub == "read":
+        newline, out_file, force, ref = True, None, False, None
+        j = 0
+        while j < len(rest):
+            a = rest[j]
+            if a in ("-n", "--no-newline"):
+                newline, j = False, j + 1
+            elif a in ("-o", "--out-file") or a.startswith("--out-file="):
+                out_file, j = take_value(rest, j, "--out-file")
+            elif a == "--force":
+                force, j = True, j + 1
+            elif a == "--account" or a.startswith("--account="):
+                die(ACCOUNT_HINT, 2)
+            elif a.startswith("-"):
+                die("read: unsupported flag %s" % a, 2)
+            elif ref is None:
+                ref, j = a, j + 1
+            else:
+                die("read takes one reference", 2)
+        if not ref:
+            die("usage: op-remote read [-n] [-o FILE [--force]] op://vault/item/field", 2)
+        if out_file and not force and os.path.lexists(out_file):
+            die("%s exists (use --force to replace it)" % out_file)  # before asking for approval
+        value = ask_mac([ref], "op read " + ref, {ref: "→ " + out_file if out_file else "stdout"})[ref]
+        data = value + ("\n" if newline else "")
+        if out_file:
+            write_secret_file(out_file, data, force)
+            print(os.path.abspath(out_file))
+        else:
+            sys.stdout.write(data)
+        return 0
+
+    env_files, j = [], 0
+    while j < len(rest):
+        a = rest[j]
+        if a == "--":
+            j += 1
+            break
+        if a == "--env-file" or a.startswith("--env-file="):
+            f, j = take_value(rest, j, "--env-file")
+            env_files.append(f)
+        elif a == "--no-masking":
+            j += 1
+        elif a == "--account" or a.startswith("--account="):
+            die(ACCOUNT_HINT, 2)
+        elif a.startswith("-"):
+            die("run: unsupported flag %s" % a, 2)
+        else:
+            break
+    cmd = rest[j:]
+    if not cmd:
+        die("usage: op-remote run [--env-file FILE]... -- CMD [ARG]...", 2)
+
+    # Only the env files' references are looked up. op:// values already in
+    # the environment (e.g. exported by a shell rc for other tools) are passed
+    # through untouched rather than sent to the Mac.
+    from_files = {}
+    for f in env_files:
+        from_files.update(parse_dotenv(f))
+    refs = sorted({v for v in from_files.values() if v.startswith("op://")})
+    if refs:
+        labels = {}
+        for k, v in from_files.items():
+            if v.startswith("op://"):
+                labels[v] = (labels[v] + ", " + k) if v in labels else k
+        values = ask_mac(refs, "op run -- " + shlex.join(cmd), labels)
+        from_files = {k: values.get(v, v) for k, v in from_files.items()}
+    env = dict(os.environ)
+    env.update(from_files)
+    try:
+        os.execvpe(cmd[0], cmd, env)
+    except OSError as e:
+        die("%s: %s" % (cmd[0], e.strerror), 127)
+
+
+# ---------------------------------------------------------------- entry
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+    elif args[0] == "serve":
+        serve(args[1:])
+    elif args[0] == "hosts":
+        hosts_cmd()
+    elif args[0] == "service":
+        service(args[1:])
+    elif args[0] in ("run", "read"):
+        sys.exit(client(args[0], args[1:]))
+    else:
+        die("unknown command %r (see --help)" % args[0], 2)
+
+
+if __name__ == "__main__":
+    main()
