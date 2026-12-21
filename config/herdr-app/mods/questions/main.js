@@ -726,7 +726,9 @@ export default class Questions extends View {
     // The fork runs on the agent's account: its CLAUDE_CONFIG_DIR, when the round has one.
     // hc runs it without a login shell, so ~/.dotfiles/commands (herdr-ask) isn't on PATH: add it.
     const withPath = ["sh", "-c", 'PATH="$HOME/.dotfiles/commands:$PATH" exec "$@"', "sh"];
-    const argv = [...withPath, ...(round.configDir ? ["env", `CLAUDE_CONFIG_DIR=${round.configDir}`] : []), "claude", forkFirstPrompt(q, focus), "--resume", round.session, "--fork-session", "--append-system-prompt", forkSystemPrompt(q, focus), "--disallowedTools", ...FORK_DENIED_TOOLS, "--allowedTools", "Bash(herdr-ask --discussion:*)", "Bash(~/.dotfiles/commands/herdr-ask --discussion:*)"];
+    // Raw claude, not claude-as: set its account-dialog opt-out here too, or resuming a
+    // session begun under another account stops at "This session belongs to another account".
+    const argv = [...withPath, "env", "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1", ...(round.configDir ? [`CLAUDE_CONFIG_DIR=${round.configDir}`] : []), "claude", forkFirstPrompt(q, focus), "--resume", round.session, "--fork-session", "--append-system-prompt", forkSystemPrompt(q, focus), "--disallowedTools", ...FORK_DENIED_TOOLS, "--allowedTools", "Bash(herdr-ask --discussion:*)", "Bash(~/.dotfiles/commands/herdr-ask --discussion:*)"];
     cx.spawn(async (cx) => {
       try {
         const r = await hc([...args, ...argv]);
