@@ -59,6 +59,57 @@ const showEmpty = () => shared("agents.empty") !== false;
 // Keep the same title rules as the shipped Agents list.
 const clean = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 
+// Floating panes (mods/pane-float) have no pane, so agents() leaves out their
+// agents. Their registry (shared "pane-float.windows") says which tab each
+// belongs to: they're listed there, after that tab's agents. (Discuss forks,
+// also paneless, aren't floats: they stay out.) A float has `pane: null` and
+// `float: true`; goTo() shows its tab, which shows the float.
+function floatAgents() {
+  const reg = shared("pane-float.windows") ?? {};
+  const addresses = Object.keys(reg);
+  if (!addresses.length) return [];
+  const byAddress = new Map(terminals().map(k => [k.address, k]));
+  const where = new Map(spaces().flatMap(s => s.tabs.map(t => [t.id, { s, t }])));
+  const on = focused()?.terminal;
+  return addresses.flatMap(address => {
+    const k = byAddress.get(address);
+    const w = where.get(reg[address].tab);
+    if (!k || k.state !== "live" || !w || !(k.program?.agent || k.agent)) return [];
+    const status = k.status === "error" ? "blocked" : ["working", "blocked", "idle", "done"].includes(k.status) ? k.status : "idle";
+    return [{
+      address, pane: null, float: true, space: w.s.id, space_name: w.s.name, tab: w.t.id, tab_index: w.t.index, tab_name: w.t.name,
+      status, since: k.since ?? null, app: k.app ?? k.agent ?? null, program: k.program, title: k.title ?? k.name ?? reg[address].name ?? "",
+      pane_name: null, seq: 0, pinned: Boolean(k.pinned ?? k.labels?.["herdr.pinned"]), focused: on === address,
+    }];
+  });
+}
+
+// agents() plus floating ones, each after the last agent of its tab (else of
+// its space, else at the end), keeping agents()'s space/tab order.
+export function withFloats(list) {
+  const extra = floatAgents().filter(f => !list.some(a => a.address === f.address));
+  if (!extra.length) return list;
+  const out = [...list];
+  for (const f of extra) {
+    let at = -1;
+    out.forEach((a, i) => { if (a.tab === f.tab) at = i; });
+    if (at < 0) out.forEach((a, i) => { if (a.space === f.space) at = i; });
+    out.splice(at < 0 ? out.length : at + 1, 0, f);
+  }
+  return out;
+}
+
+// Show an agent: focus its pane, or for a float (no pane), show its tab.
+export function goTo({ pane, tab, space }) {
+  if (pane) return run("pane.focus", { pane });
+  const id = space ?? spaces().find(s => s.tabs.some(t => t.id === tab))?.id;
+  if (id) run("space.select", { id });
+  if (tab) run("tab.select", { id: tab });
+}
+
+// The tab a floating terminal belongs to, or null (not a float).
+const floatTab = address => (shared("pane-float.windows") ?? {})[address]?.tab ?? null;
+
 function labelsFor(list) {
   const leads = new Map();
   for (const pane of panes()) {
@@ -262,7 +313,7 @@ export function usageCard(t, c) {
   // A pinned card can be reached: a click on an agent goes to it.
   const agentRow = (a, i) => h_flex().id(`card-agent-${i}`).h(CARD.agent).flex_none().gap(7).px(4).items_center().rounded(5).text_size(12)
     .when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
-    .on_click(() => { run("pane.focus", { pane: a.pane }); closeOverlay(props().overlay); })
+    .on_click(() => { goTo({ pane: a.pane, tab: a.tab, space: a.spaceId }); closeOverlay(props().overlay); })
     .child(mark(t, a.status, true))
     .when(Boolean(a.icon), el => el.child(cardIcon(a, 13, t)))
     .child(h_flex().flex_1().min_w(0).gap(5).items_center()
@@ -487,7 +538,7 @@ export class AgentList {
         else if (this.hovered === a.address) this.hovered = null;
         cx.notify();
       })
-      .on_click(() => run("pane.focus", { pane: a.pane }))
+      .on_click(() => goTo(a))
       .when(Boolean(branch), el => el.child(treeSegment(t, branch)))
       .when(Boolean(dot), el => el.child(div().size(6).rounded(3).flex_none().bg(dot)))
       // Pinned rows sit outside their machine's group: its icon says where, before the agent's.
@@ -498,7 +549,10 @@ export class AgentList {
         .child(div().min_w(0).max_w(full && detail ? 112 : 200).truncate().text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground).child(title))
         .when(full && Boolean(detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`)))
         .when(asking > 0, el => el.child(div().id(`asking-${a.address}`).flex_none().text_size(11.5)
-          .tooltip(`${asking} question${asking === 1 ? "" : "s"} waiting`).child("💬"))))
+          .tooltip(`${asking} question${asking === 1 ? "" : "s"} waiting`).child("💬")))
+        // A floating pane's agent (mods/pane-float): the pane header's float icon.
+        .when(Boolean(a.float), el => el.child(div().id(`float-${a.address}`).flex_none().text_color(t.dim)
+          .tooltip("Floating window").child(svg("mods/sheet-pane-nav/float.svg").size(12)))))
       .when(Boolean(machine) && !navGroup && !a.pinned, el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
       .when(members.length > 0, el => el.child(h_flex().id(`helper-fold-${a.address}`).gap(2).flex_none().items_center()
         .text_size(11.5).text_color(folded ? t[helperStatus] ?? t.dim : t.dim)
@@ -546,7 +600,9 @@ export class AgentList {
   subRow(t, parent, { terminal: k, status, lines }, shown, listed, byPriority, pass) {
     const pic = appIcon(k.program, 14, t);
     // A record has no terminal of its own: a click peeks its owner.
+    // A floating one (mods/pane-float) has no pane: show its tab, which shows it.
     const open = () => k.owner ? run("terminal.peek", { terminal: k.owner })
+      : floatTab(k.address) ? goTo({ tab: floatTab(k.address) })
       : run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address });
     return h_flex().id(`helper-${parent}-${k.address}`).h(26).pl(pass != null ? 15 : 28).pr(8).rounded(7).flex_none().items_center()
       .when(k.address === shown, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
@@ -670,7 +726,7 @@ export class AgentList {
   rows(t, rail) {
     const all = terminals();
     if (this.persist) this.restorePins(all);
-    const list = agents().map(agent => {
+    const list = withFloats(agents()).map(agent => {
       const request = this.pendingPins.get(agent.address);
       if (!request?.visible) return agent;
       if (request.accepted && agent.pinned === request.pinned) {
@@ -732,7 +788,8 @@ export class AgentList {
     }
 
     const ordered = [...pinned, ...rest];
-    setAgentOrder(ordered.map(({ agent }) => agent.address));
+    // Floats stay out: agent.next would peek at them over the shown tab.
+    setAgentOrder(ordered.filter(({ agent }) => !agent.float).map(({ agent }) => agent.address));
 
     // Each account's newest usage report, with its agent's program for the icon. Child
     // terminals count too (e.g. a Codex run an agent started with `hc run`).
@@ -754,7 +811,7 @@ export class AgentList {
         const { label, detail } = titles.get(a.address) ?? {};
         (agentsOn.get(u.acct) ?? agentsOn.set(u.acct, new Map()).get(u.acct)).set(a.address, {
           space: a.space_name || label || "", detail: a.space_name ? detail ?? null : null, machine: machineOf(a),
-          status: state ?? "idle", focused: Boolean(a.focused), pane: a.pane,
+          status: state ?? "idle", focused: Boolean(a.focused), pane: a.pane, tab: a.tab, spaceId: a.space,
           icon: a.program?.icon ?? null, tint: Boolean(a.program?.tint),
         });
       }
@@ -766,7 +823,7 @@ export class AgentList {
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
     if (rail) return ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
       .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
-      .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => run("pane.focus", { pane: a.pane }))
+      .tooltip(`${a.space_name} · ${a.tab_name}${a.float ? " · floating" : ""}`).on_click(() => goTo(a))
       .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
       .child(mark(t, this.seen(a), true))));
 
@@ -922,7 +979,7 @@ export class AgentList {
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
         const folded = (choices[a.address] ?? layoutOptions().helpers === "folded") && !forced;
         // Archive to the backlog: Claude Code sessions only, not a question panel's Discuss fork (throwaway).
-        const archivable = a.app === "claude-code" && !byAddress.get(a.address)?.labels?.["questions.discuss"];
+        const archivable = !a.float && a.app === "claude-code" && !byAddress.get(a.address)?.labels?.["questions.discuss"];
         const dot = navGroup && !a.pinned ? dotColor.get(a.space) ?? null : null;
         // Under a NavGroup space header, each agent branches off the header's tree line.
         const last = i === members.length - 1;

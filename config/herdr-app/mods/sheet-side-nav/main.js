@@ -5,7 +5,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { agents, checking, exec, keys, layout, layoutOptions, openOverlay, props, run, setShared, shared, spaces, theme, updates, window } from "herdr";
-import { AgentList, groupedBySpace, sortMenu, sortOf, usageCard } from "./agents.js";
+import { AgentList, groupedBySpace, sortMenu, sortOf, usageCard, withFloats } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { MachineIcons, machineGlyph } from "./machine-icons.js";
 import { SpaceList } from "./spaces.js";
@@ -150,7 +150,7 @@ export default class SheetSide extends View {
   // "Agents 12": the window has no status row to count them. Grouped by space, no
   // "Needs you" group says how many need you, so the heading does.
   agentsTitle(t) {
-    const list = agents();
+    const list = withFloats(agents());
     const needs = groupedBySpace() ? list.filter(a => a.status === "blocked").length : 0;
     return h_flex().gap(6).items_center().child("Agents")
       .when(list.length > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(String(list.length))))

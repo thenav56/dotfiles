@@ -76,6 +76,7 @@
     "cmd-shift-w": "tab.close",
     "cmd-e": "mod.open:split-flip",
     "cmd-shift-m": "mod.open:pane-move",
+    "cmd-shift-f": "mod.open:pane-float",
     "cmd-d": "mod.open:agent-switcher",
     "cmd-shift-d": "mod.open:space-switcher",
     "cmd-g": "mod.open:questions-toggle",

@@ -7,6 +7,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
 import { spaces, panes, terminals, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
+import { floats, syncFloats } from "./floats.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 
 
@@ -172,6 +173,23 @@ export default class Tabs extends View {
   }
 
   render(cx) {
+    // Floating panes show only with their tab (mods/pane-float/floats.js); this
+    // bar re-renders on every tab switch and pane change, so it keeps them in
+    // step. Its first sync (a restart, a layout switch back here) drops window
+    // ids of windows that are closed now; a float waiting on the core is
+    // checked again when it could give up.
+    if (!checking() && Object.keys(floats()).length && !this.floatSync) {
+      this.floatSync = true;
+      cx.timer.after(0, cx => {
+        this.floatSync = false;
+        const wake = syncFloats({ fresh: !this.floatsFresh });
+        this.floatsFresh = true;
+        if (wake != null && !this.floatWake) {
+          this.floatWake = true;
+          cx.timer.after(wake, cx => { this.floatWake = false; cx.notify(); });
+        }
+      });
+    }
     const t = theme();
     const space = spaces().find(p => p.active);
     const shown = space?.tabs ?? [];
