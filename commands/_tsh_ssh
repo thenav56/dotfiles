@@ -30,20 +30,66 @@ set -e
 # export OP_TSH_PASS='op://Work/Teleport/password'
 # export OP_TSH_OTP='op://Work/Teleport/one-time password?attribute=otp'
 #
+# ---- MFA - OTP: With 1password on the Mac, via op-remote (SSH remotes) ---------
+#
+# Same OP_TSH_* refs as above, then either pass --use-op-remote or
+# export OP_TSH_USE_REMOTE='true'
+# (needs `op-remote serve --host <this host>` on the Mac and the Teleport
+# item in its allowlist; one approval + Touch ID per login)
+#
 
+# TODO: Check if tools used here are installed
+# For expect: sudo pacman -S expect
+
+
+_SCRIPT_DIR="${0:A:h}"
 
 _1PASSWORD_COMMAND="$(cat <<'EOF'
 set USERNAME $env(OP_TSH_USER)
+set timeout 30
+# Never send a secret unless its prompt showed up (output is not masked).
+proc wait_for {prompt} {
+    expect {
+        -exact $prompt {}
+        timeout { puts stderr "\ntsh login: timed out waiting for: $prompt"; exit 1 }
+        eof { puts stderr "\ntsh login: exited before: $prompt"; exit 1 }
+    }
+}
 spawn tsh login --proxy "$env(OP_TSH_PROXY)" --user "$USERNAME" --mfa-mode=otp
-expect "Enter password for Teleport user $USERNAME:"
+wait_for "Enter password for Teleport user $USERNAME:"
 send -- "$env(OP_TSH_PASS)\n"
-expect "Enter an OTP code from a device:"
+wait_for "Enter an OTP code from a device:"
 send -- "$env(OP_TSH_OTP)\n"
 expect eof
+lassign [wait] pid spawnid os_error status
+exit $status
 EOF
         )"
 
 # ---- 1password ---------------------------------------------
+
+function tsh_login_op_remote() {
+    local op_remote="$_SCRIPT_DIR/op-remote"
+    [[ -x "$op_remote" ]] || op_remote="$(command -v op-remote)" || {
+        echo 'op-remote not found next to this script or on PATH' >&2
+        return 1
+    }
+    local var
+    for var in OP_TSH_PROXY OP_TSH_USER OP_TSH_PASS OP_TSH_OTP; do
+        [[ "${(P)var}" = op://* && "${(P)var}" != *[$'\'\n\r']* ]] || {
+            echo "$var must be an op:// reference (no quotes/newlines) for --use-op-remote" >&2
+            return 1
+        }
+    done
+    # op-remote only looks up refs from --env-file (op:// values in the env pass
+    # through as-is), so hand it the refs as a temp env file: =(...) is removed
+    # once the command exits.
+    "$op_remote" run --env-file =(
+        for var in OP_TSH_PROXY OP_TSH_USER OP_TSH_PASS OP_TSH_OTP; do
+            print -r -- "$var='${(P)var}'"
+        done
+    ) -- expect -c "$_1PASSWORD_COMMAND"
+}
 
 function tsh_login() {
 
@@ -53,7 +99,9 @@ function tsh_login() {
         }
 
     else
-        if [[ "$OP_TSH_USE" = "true" ]]; then
+        if [[ "$OP_TSH_USE_REMOTE" = "true" ]]; then
+            tsh status &>/dev/null || tsh_login_op_remote
+        elif [[ "$OP_TSH_USE" = "true" ]]; then
             tsh status &>/dev/null || {
                 op run -- expect -c "$_1PASSWORD_COMMAND"
             }
@@ -71,8 +119,6 @@ function tsh_clusters() {
 }
 
 
-tsh_login
-
 function tsh_ssh() {
     if (( ${+TSH_SSH_USER} )); then
         local cluster=$(tsh_clusters | fzf)
@@ -84,7 +130,17 @@ function tsh_ssh() {
     fi
 }
 
-case "$1" in
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        --use-op-remote) OP_TSH_USE_REMOTE=true ;;
+        *) args+=("$arg") ;;
+    esac
+done
+
+tsh_login
+
+case "${args[1]}" in
     clusters)
         tsh_clusters ;;
     *)
