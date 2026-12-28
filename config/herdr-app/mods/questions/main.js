@@ -11,11 +11,13 @@
 // target is picked once, from the tab the panel opened in: the terminal with a
 // round, else an agent, preferring the focused one. Rounds, drafts and what was
 // sent live in shared("questions") by terminal address, so closing and
-// reopening the panel loses nothing.
+// reopening the panel loses nothing. sync.js keeps them in step with the panel
+// on another desktop, through labels on the agent's terminal.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, TextView, Textarea, TextareaState, ScrollHandle } from "gpui-base";
 import { terminals, panes, spaces, focused, theme, shared, setShared, hc, exec, notify, nextCommand, run, openOverlay, closeOverlay } from "herdr";
+import { MAX_LABEL_BYTES, NOTES, PREFIX, TYPING_MS, Writer, content, keepReplaced, labelFor, mergeRounds, newDevice, newestOf, noteText, otherLabels, readLabel, stamp } from "./sync.js";
 
 const LABEL = "questions.round";
 const PANE_NAME = "❓ Questions"; // the pane header shows the mod's folder name otherwise
@@ -33,7 +35,10 @@ const FRESH_MS = 5000;
 // Earlier rounds older than this don't nag about unsent answers.
 const UNSENT_WINDOW_MS = 24 * 3600 * 1000;
 const KEEP_ROUNDS = 12;
-const NOTES = "#notes"; // input key for the round's free-form notes, beside the question ids
+const DEVICE_KEY = "questions.device"; // this desktop's id, in its label's name
+const WRITE_TIMEOUT_MS = 10000;
+// Drafts of terminals on a machine that's gone for this long are dropped.
+const GONE_MS = 14 * 24 * 3600 * 1000;
 
 // What an Explain asks about one answer (an option or the recommendation).
 const explainAsk = (focus) =>
@@ -79,6 +84,13 @@ function roundOf(term) {
   }
 }
 
+// Whether a terminal is a Discuss fork of the agent at `address`. The fork runs
+// on the agent's machine, whose name differs per desktop (none where it's local).
+const discusses = (term, address) => {
+  const d = discussOf(term);
+  return Boolean(d?.target && address) && bare(d.target) === bare(address) && machineOf(term.address) === machineOf(address);
+};
+const bare = (address) => address.slice(address.indexOf("/") + 1);
 const termByAddress = (address) => terminals().find((t) => t.address === address) ?? null;
 const shownTab = () => spaces().find((s) => s.active)?.tabs.find((t) => t.active)?.id ?? null;
 const windows = () => shared(WINDOWS) ?? {};
@@ -142,8 +154,18 @@ export default class Questions extends View {
     // from the tab on first sync.
     this.target = props?.target ? { address: props.target } : null;
     this.inputs = new Map(); // `${round}:${qid}` -> TextareaState
+    this.bases = new Map(); // same keys -> {stored, value}: what the box was last filled with
+    this.typedAt = new Map(); // same keys -> when it was last typed in
     this.inputRound = null;
     this.dirty = false;
+    this.others = { key: "", labels: [] }; // the other desktops' labels, parsed
+    this.held = false; // a merge waits for the typing to stop
+    this.writer = null; // {address, writer}: writes this desktop's label
+    this.stale = true; // the store changed since the label was last compared
+    this.tooBig = false;
+    this.wanted = null; // {address, open, value}: what this desktop's label should say
+    this.unmerged = false; // a round just opened: merge even if the labels are the same
+    this.closed = false;
     this.pushing = false;
     this.handoff = null; // a composed message on the clipboard, waiting for Mark as sent (see copy())
     this.syncing = false;
@@ -165,6 +187,7 @@ export default class Questions extends View {
     this.summarizing = new Set(); // fork addresses asked to wrap up
     this.collected = new Set(); // fork addresses whose summary was taken
     cx.timer.every(2000, () => this.flush());
+    cx.timer.every(500, (cx) => this.syncDesktops(cx));
     cx.timer.every(600, (cx) => this.collectDiscussions(cx));
     this.pendingShow = null; // {address, until}: a fork to show once the app sees it
     cx.timer.every(150, (cx) => this.showPending(cx));
@@ -220,10 +243,128 @@ export default class Questions extends View {
   saveHistory(rounds) {
     const all = { ...(shared(STORE) ?? {}) };
     all[this.target.address] = { rounds: rounds.slice(-KEEP_ROUNDS) };
-    // Drop entries for terminals that no longer exist.
-    const live = new Set(terminals().map((t) => t.address));
-    for (const k of Object.keys(all)) if (!live.has(k)) delete all[k];
+    // Drop entries for terminals that no longer exist. A machine that shows none
+    // at all is just unreachable: its drafts stay.
+    const addresses = terminals().map((t) => t.address);
+    const live = new Set(addresses);
+    const reachable = new Set(addresses.map(machineOf));
+    const old = (k) => Date.now() - (all[k]?.rounds?.at(-1)?.at ?? 0) > GONE_MS;
+    for (const k of Object.keys(all)) if (!live.has(k) && k !== this.target.address && (reachable.has(machineOf(k)) || old(k))) delete all[k];
     setShared(STORE, all);
+    this.stale = true;
+  }
+
+  // ---------------------------------------------------------------- desktops
+
+  device() {
+    let id = shared(DEVICE_KEY);
+    if (!id) setShared(DEVICE_KEY, (id = newDevice()));
+    return id;
+  }
+
+  // An edit of a stored answer, made here at `at`.
+  edited(round, qid, old, next, at = Date.now()) {
+    return stamp(old, next, this.device(), at, newestOf(this.others.labels, round.id, qid));
+  }
+
+  // Takes in what the other desktops wrote on the agent's terminal, and writes
+  // what changed here. Runs on a timer, so it does nothing when nothing changed.
+  syncDesktops(cx) {
+    const term = this.target ? termByAddress(this.target.address) : null;
+    if (!term || !this.synced || this.closed) return;
+    if (this.mergeOthers(term)) cx.notify();
+    if (this.refreshBoxes()) cx.notify();
+    this.publish(term);
+  }
+
+  mergeOthers(term) {
+    const labels = otherLabels(term.labels, this.device());
+    const key = JSON.stringify([term.address, labels]);
+    if (key === this.others.key && !this.held && !this.unmerged) return false;
+    if (key !== this.others.key) this.others = { key, labels: labels.map(([k, raw]) => readLabel(k, raw, Date.now())).filter(Boolean) };
+    this.flush();
+    this.unmerged = false;
+    const before = this.history();
+    const { rounds, held } = mergeRounds(before, this.others.labels, this.device(), this.typing());
+    this.held = held;
+    if (rounds === before) return false;
+    this.saveHistory(rounds);
+    return true;
+  }
+
+  typing() {
+    const since = Date.now() - TYPING_MS;
+    return new Set([...this.typedAt].filter(([, at]) => at > since).map(([key]) => key));
+  }
+
+  // Brings the boxes in line with the store after a merge. A box holding text
+  // that isn't in the store yet is left alone.
+  refreshBoxes() {
+    const round = this.currentRound();
+    if (!round || this.inputRound !== round.id) return false;
+    let changed = false;
+    for (const [key, s] of [...this.inputs]) {
+      const a = round.answers?.[splitKey(key)[1]];
+      const base = this.bases.get(key);
+      if (!base || s.value() !== base.value) continue;
+      if (a?.sent) this.dropInput(key);
+      else if ((a?.text ?? "") !== base.stored) this.fill(key, a?.text ?? "");
+      else continue;
+      changed = true;
+    }
+    return changed;
+  }
+
+  fill(key, text) {
+    const s = this.inputs.get(key);
+    if (!s) return;
+    s.set_value(text);
+    // Compared with what the box reads back, so a box that alters the text
+    // (line ends, say) doesn't look typed in.
+    this.bases.set(key, { stored: text, value: s.value() });
+  }
+
+  dropInput(key) {
+    this.inputs.get(key)?.release();
+    this.inputs.delete(key);
+    this.bases.delete(key);
+    this.typedAt.delete(key);
+  }
+
+  dropInputs() {
+    for (const key of [...this.inputs.keys()]) this.dropInput(key);
+  }
+
+  publish(term = this.target ? termByAddress(this.target.address) : null, last = false) {
+    if (!term) return;
+    const { address } = term;
+    const name = PREFIX + this.device();
+    if (this.writer?.address !== address) {
+      this.writer = {
+        address,
+        writer: new Writer(async (value) => (await exec("hc", ["label", address, `${name}=${value ?? ""}`], { timeout: WRITE_TIMEOUT_MS })).code === 0),
+      };
+      this.stale = true;
+    }
+    const shown = term.labels?.[name] || undefined;
+    if (this.stale || this.wanted?.address !== address || this.wanted.open !== roundOf(term)?.id) {
+      const open = roundOf(term)?.id;
+      this.wanted = { address, open, value: labelFor(this.history(), open, this.device()) };
+      this.stale = false;
+      const tooBig = byteLength(this.wanted.value ?? "") > MAX_LABEL_BYTES;
+      if (tooBig && !this.tooBig) notify({ title: "Questions", body: "These answers are too long to show on your other desktop. They stay here, and Push still works.", level: "warning", timeout: 6000 });
+      this.tooBig = tooBig;
+    }
+    if (this.tooBig) return;
+    const { value } = this.wanted;
+    const { writer } = this.writer;
+    if (!last) writer.tick(shown, value, Date.now());
+    else if (shown !== value) {
+      // Closing: one last write, after the one still on its way if there is one.
+      const write = ["label", address, `${name}=${value ?? ""}`];
+      if (writer.busy(Date.now())) return exec("sh", ["-c", 'sleep 1; exec hc "$@"', "sh", ...write], { timeout: WRITE_TIMEOUT_MS });
+      return exec("hc", write, { timeout: WRITE_TIMEOUT_MS });
+    }
   }
 
   // Copies typed drafts into the store. Typing only touches memory (a shared
@@ -232,14 +373,20 @@ export default class Questions extends View {
     if (!this.dirty || !this.target) return;
     this.dirty = false;
     const rounds = this.history().map((r) => ({ ...r, answers: { ...(r.answers ?? {}) } }));
+    let changed = false;
     for (const [key, state] of this.inputs) {
+      const value = state.value();
+      if (value === this.bases.get(key)?.value) continue;
       const [rid, qid] = splitKey(key);
       const r = rounds.find((x) => x.id === rid);
       if (!r) continue;
-      if (qid === NOTES) r.notes = state.value();
-      else if (!r.answers[qid]?.sent) r.answers[qid] = { ...(r.answers[qid] ?? {}), text: state.value() };
+      const old = r.answers[qid] ?? {};
+      if (old.sent) continue;
+      r.answers[qid] = this.edited(r, qid, old, { ...old, text: value }, this.typedAt.get(key));
+      this.bases.set(key, { stored: value, value });
+      changed = true;
     }
-    this.saveHistory(rounds);
+    if (changed) this.saveHistory(rounds);
   }
 
   // ---------------------------------------------------------------- sync
@@ -274,7 +421,11 @@ export default class Questions extends View {
     }
     this.synced = true;
     const current = this.currentRound();
-    if (current && this.inputRound !== current.id) this.makeInputs(current);
+    if (current && this.inputRound !== current.id) {
+      this.flush();
+      this.makeInputs(current);
+      this.unmerged = true;
+    }
     if (current) this.takeInbox(current);
   }
 
@@ -289,28 +440,31 @@ export default class Questions extends View {
       const answers = { ...(r.answers ?? {}) };
       for (const q of waiting) {
         const { inbox = [], ...a } = answers[q.id] ?? {};
-        const s = this.inputs.get(`${r.id}:${q.id}`);
-        const before = (s ? s.value() : a.text ?? "").trimEnd();
-        const added = inbox.map((summary) => `Discussion summary:\n${summary.trim()}`).join("\n\n");
-        a.text = before ? `${before}\n\n${added}` : added;
-        s?.set_value(a.text);
-        answers[q.id] = a;
+        const before = (a.text ?? "").trimEnd();
+        // The panel on another desktop may have added it already.
+        const added = inbox.filter((summary) => !before.includes(summary.trim())).map((summary) => `Discussion summary:\n${summary.trim()}`).join("\n\n");
+        const text = [before, added].filter(Boolean).join("\n\n");
+        answers[q.id] = a.sent || !added ? a : this.edited(r, q.id, a, { ...a, text });
       }
       return { ...r, answers };
     });
     this.saveHistory(rounds);
+    this.refreshBoxes();
   }
 
   makeInputs(round) {
-    for (const s of this.inputs.values()) s.release();
-    this.inputs.clear();
+    this.dropInputs();
     this.inputRound = round.id;
     const add = (key, placeholder, value) => {
       const s = TextareaState.new({ placeholder, value });
       // One line at rest (text still grows it); room to write while focused.
       s.set_auto_grow(1, 10);
+      const id = `${round.id}:${key}`;
       s.on("change", (_e, cx) => {
+        // Filled by a merge, or released: not typing.
+        if (this.inputs.get(id) !== s || s.value() === this.bases.get(id)?.value) return;
         this.dirty = true;
+        this.typedAt.set(id, Date.now());
         cx.notify();
       });
       s.on("focus", (_e, cx) => {
@@ -322,7 +476,8 @@ export default class Questions extends View {
         this.flush();
         cx.notify();
       });
-      this.inputs.set(`${round.id}:${key}`, s);
+      this.inputs.set(id, s);
+      this.bases.set(id, { stored: value, value: s.value() });
     };
     for (const q of round.questions) {
       const a = round.answers?.[q.id];
@@ -330,7 +485,7 @@ export default class Questions extends View {
       const placeholder = q.options ? "A note, or your own answer" : q.recommended ? "Your answer, or leave empty and Accept" : "Your answer";
       add(q.id, placeholder, a?.text ?? "");
     }
-    add(NOTES, "Anything else to tell the agent (sent with the answers)", round.notes ?? "");
+    add(NOTES, "Anything else to tell the agent (sent with the answers)", round.answers?.[NOTES]?.text ?? round.notes ?? "");
     if (!this.clearReason) {
       this.clearReason = TextareaState.new({ placeholder: "Reason (optional)" });
       this.clearReason.set_auto_grow(1, 4);
@@ -344,7 +499,7 @@ export default class Questions extends View {
 
   notesText(round) {
     const s = this.inputs.get(`${round.id}:${NOTES}`);
-    return (s ? s.value() : round.notes ?? "").trim();
+    return (s ? s.value() : round.answers?.[NOTES]?.text ?? round.notes ?? "").trim();
   }
 
   // The round the agent's label shows now, else nothing: once it clears the
@@ -370,7 +525,11 @@ export default class Questions extends View {
     const rounds = this.history().map((r) => {
       if (r.id !== round.id) return r;
       const answers = { ...(r.answers ?? {}) };
-      for (const qid of qids) answers[qid] = fn({ ...(answers[qid] ?? {}) }, r.questions.find((q) => q.id === qid));
+      for (const qid of qids) {
+        const old = answers[qid] ?? {};
+        if (old.sent) continue;
+        answers[qid] = this.edited(r, qid, old, fn({ ...old }, r.questions.find((q) => q.id === qid)));
+      }
       return { ...r, answers };
     });
     this.saveHistory(rounds);
@@ -422,7 +581,7 @@ export default class Questions extends View {
     const lines = [`Answers from the question panel${round.topic ? ` (${round.topic})` : ""}${late ? ", left unsent when that round closed" : ""}:`, ""];
     const answers = {};
     for (const q of ready) {
-      const { inbox, ...a } = this.draft(round, q.id);
+      const a = content(this.draft(round, q.id));
       answers[q.id] = a;
       lines.push(`${q.id}${q.title ? ` (${q.title})` : ""}: ${answerText(a).replace(/\n/g, "\n   ")}`);
     }
@@ -444,23 +603,36 @@ export default class Questions extends View {
       if (r.id !== msg.round) return r;
       const answers = { ...(r.answers ?? {}) };
       for (const [qid, a] of Object.entries(msg.answers)) {
-        if (answers[qid]?.sent) continue;
-        answers[qid] = { ...a, sent: true };
-        this.inputs.get(`${r.id}:${qid}`)?.release();
-        this.inputs.delete(`${r.id}:${qid}`);
+        const old = answers[qid] ?? {};
+        if (old.sent) continue;
+        const { text, choice, accept, ...rest } = old;
+        const next = this.edited(r, qid, old, { ...rest, ...a, sent: true });
+        // Changed while the message was on its way: it went out as it was, and
+        // the card keeps the later version.
+        const later = content(old);
+        if (answered(later) && answerText(later) !== answerText(a)) Object.assign(next, keepReplaced(next.replaced, {}, { ...later, by: this.device(), v: next.v }));
+        answers[qid] = next;
+        this.dropInput(`${r.id}:${qid}`);
       }
       if (!msg.notes) return { ...r, answers };
-      // Clear the notes box unless it was edited since the message was made.
+      // Clear the notes unless they were edited since the message was made.
       const box = this.inputs.get(`${r.id}:${NOTES}`);
-      const keep = box && box.value().trim() !== msg.notes ? box.value() : "";
-      box?.set_value(keep);
-      return { ...r, answers, notes: keep, sentNotes: [...(r.sentNotes ?? []), msg.notes] };
+      const old = answers[NOTES] ?? {};
+      const now = box ? box.value() : old.text ?? "";
+      const keep = now.trim() !== msg.notes ? now : "";
+      answers[NOTES] = this.edited(r, NOTES, old, { ...old, text: keep });
+      if (box) this.fill(`${r.id}:${NOTES}`, keep);
+      return { ...r, answers, sentNotes: [...(r.sentNotes ?? []), { id: `${this.device()}:${answers[NOTES].v ?? Date.now()}`, text: msg.notes }] };
     });
     this.saveHistory(rounds);
+    this.publish(); // the other desktop should know at once, so it doesn't push them again
     if (this.handoff?.round === msg.round) this.handoff = null;
   }
 
   push(cx) {
+    // Another desktop may just have pushed some of these.
+    const term = this.target ? termByAddress(this.target.address) : null;
+    if (term && !this.pushing && this.mergeOthers(term)) this.refreshBoxes();
     const round = this.currentRound();
     if (!round || this.pushing) return;
     const msg = this.compose(round);
@@ -527,7 +699,7 @@ export default class Questions extends View {
   forkFor(round, qid) {
     return terminals().find((t) => {
       const d = discussOf(t);
-      return d && d.target === this.target?.address && d.round === round.id && d.qid === qid;
+      return d && discusses(t, this.target?.address) && d.round === round.id && d.qid === qid;
     }) ?? null;
   }
 
@@ -557,6 +729,7 @@ export default class Questions extends View {
     const all = windows();
     const live = new Set(terminals().map((t) => t.address));
     for (const address of Object.keys(all)) if (live.size && !live.has(address)) setWin(address, null);
+    for (const set of [this.collected, this.summarizing]) for (const address of set) if (live.size && !live.has(address)) set.delete(address);
     const sizes = shared(SIZE_KEY) ?? {};
     const dead = Object.keys(sizes).filter((a) => live.size && !live.has(a));
     if (dead.length) {
@@ -570,7 +743,7 @@ export default class Questions extends View {
     if (!tab || !shown) return;
     for (const t of terminals()) {
       const d = discussOf(t);
-      if (!d || d.target !== this.target.address || this.collected.has(t.address)) continue;
+      if (!d || !discusses(t, this.target.address) || this.collected.has(t.address)) continue;
       if (panes().some((p) => p.terminal === t.address)) continue;
       const w = windows()[t.address];
       if (shown === tab && !w) this.showFork(t.address);
@@ -604,7 +777,8 @@ export default class Questions extends View {
     const reason = (this.clearReason?.value() ?? "").trim();
     const address = this.target?.address;
     this.clearing = null;
-    this.clearReason?.release();
+    this.clearReason?.blur();
+    this.clearReason?.set_value("");
     if (!address) return;
     this.flush();
     cx.spawn(async (cx) => {
@@ -672,7 +846,7 @@ export default class Questions extends View {
     for (const t of terminals()) {
       const d = discussOf(t);
       const raw = t.labels?.["questions.discussion"];
-      if (!d || !raw || d.target !== this.target.address || this.collected.has(t.address)) continue;
+      if (!d || !raw || !discusses(t, this.target.address) || this.collected.has(t.address)) continue;
       let posted;
       try {
         posted = JSON.parse(raw);
@@ -991,7 +1165,7 @@ export default class Questions extends View {
     const tell = Boolean(this.clearing?.tell);
     const cancel = (cx) => {
       this.clearing = null;
-      this.clearReason?.release();
+      this.clearReason?.blur(); // not release(): the next Clear uses it again
       cx.notify();
     };
     return v_flex()
@@ -1092,8 +1266,8 @@ export default class Questions extends View {
 
   // An earlier round's answers as one message, like Push's.
   recap(r) {
-    const qs = r.questions.filter((q) => answered(r.answers?.[q.id]));
-    const notes = (r.sentNotes ?? []).join("\n\n");
+    const qs = r.questions.filter((q) => answered(r.answers?.[q.id]) && !r.answers[q.id].elsewhere);
+    const notes = (r.sentNotes ?? []).map(noteText).join("\n\n");
     if (!qs.length && !notes) return null;
     const lines = [`Answers from the question panel${r.topic ? ` (${r.topic})` : ""}, again from an earlier round:`, ""];
     for (const q of qs) lines.push(`${q.id}${q.title ? ` (${q.title})` : ""}: ${answerText(r.answers[q.id]).replace(/\n/g, "\n   ")}`);
@@ -1148,7 +1322,7 @@ export default class Questions extends View {
     };
     if (this.expanded.has(key)) return this.card(t, round, q, true, toggle);
     const a = this.draft(round, q.id);
-    const preview = answered(a) ? answerText(a).split("\n")[0] : "no answer";
+    const preview = a.elsewhere ? "sent from your other desktop" : answered(a) ? answerText(a).split("\n")[0] : "no answer";
     return h_flex()
       .id(`q-fold-${key}`)
       .items_center()
@@ -1350,7 +1524,58 @@ export default class Questions extends View {
       const shown = a.choice && q.options?.length ? (a.text ?? "").trim() : answered(a) ? answerText(a) : "";
       if (shown) card.child(div().px(10).py(8).rounded(8).bg(t.surface).text_size(12.5).child(selectable(`q-answer-${key}`, typed(shown))));
     }
+    if (a.elsewhere) card.child(div().text_size(11.5).text_color(t.dim).child("Answered from your other desktop. Anything shown here was a draft that wasn't sent."));
+    this.replacedRows(t, card, round, q.id, !a.sent && !readonly);
     return this.withForkRow(t, card, q, key, fork);
+  }
+
+  // An answer another desktop's edit replaced before it had arrived there:
+  // offered back, so a slow connection never loses text.
+  replacedRows(t, card, round, qid, canUse) {
+    const replaced = round.answers?.[qid]?.replaced ?? {};
+    for (const [id, r] of Object.entries(replaced)) {
+      const key = `${round.id}-${qid}-${id}`;
+      const forget = ({ replaced: all, ...a }) => {
+        const { [id]: _, ...left } = all ?? {};
+        return Object.keys(left).length ? { ...a, replaced: left } : a;
+      };
+      card.child(
+        v_flex()
+          .gap(4)
+          .p(8)
+          .rounded(8)
+          .border_1()
+          .border_color(t.warning ?? t.accent)
+          .child(div().text_size(10.5).font_semibold().text_color(t.dim).child(canUse ? "ALSO WRITTEN, REPLACED BY A NEWER EDIT" : "ALSO WRITTEN, NOT SENT"))
+          .child(div().text_size(12.5).child(selectable(`q-replaced-${key}`, typed(answerText(r)))))
+          .child(
+            h_flex()
+              .gap(4)
+              .justify_end()
+              .child(this.smallButton(t, `q-replaced-dismiss-${key}`, "Dismiss", () => this.patchKept(round, qid, forget), "Forget this version"))
+              .child(this.smallButton(t, `q-replaced-copy-${key}`, "Copy", (cx) => cx.write_to_clipboard(answerText(r)), "Copy this version"))
+              .when(canUse, (el) =>
+                el.child(this.smallButton(t, `q-replaced-use-${key}`, "Use this", () => this.patchKept(round, qid, forget, r), "Make this version the answer again")),
+              ),
+          ),
+      );
+    }
+  }
+
+  // Changes the kept versions of an answer, and puts one back when `use` is given.
+  patchKept(round, qid, forget, use = null) {
+    this.flush();
+    this.saveHistory(
+      this.history().map((r) => {
+        if (r.id !== round.id) return r;
+        const old = r.answers?.[qid] ?? {};
+        const { text, choice, accept, ...rest } = forget(old);
+        const { sent, ...back } = content(use);
+        const next = use && !old.sent ? this.edited(r, qid, old, { ...rest, ...back }) : forget(old);
+        return { ...r, answers: { ...r.answers, [qid]: next } };
+      }),
+    );
+    this.refreshBoxes();
   }
 
   // Rows that hold selectable text act on a plain click only: a drag or a
@@ -1437,9 +1662,10 @@ export default class Questions extends View {
           .text_size(12.5)
           .opacity(0.75)
           .child(div().flex_none().child("✓"))
-          .child(div().flex_1().min_w(0).child(selectable(`q-sent-note-text-${round.id}-${i}`, typed(n)))),
+          .child(div().flex_1().min_w(0).child(selectable(`q-sent-note-text-${round.id}-${i}`, typed(noteText(n))))),
       );
     if (input && !readonly) card.child(Textarea.new(input).w_full().px(10).py(8).rounded(8).border_1().border_color(t.input).bg(t.surface).text_size(12.5).text_color(t.foreground));
+    this.replacedRows(t, card, round, NOTES, !readonly);
     return card;
   }
 
@@ -1559,7 +1785,19 @@ export default class Questions extends View {
 
   async close() {
     this.flush();
+    this.closed = true;
+    const write = this.synced ? this.publish(undefined, true) : null;
+    this.dropInputs();
+    this.clearReason?.release();
+    this.clearReason = null;
+    await write;
   }
+}
+
+function byteLength(s) {
+  let n = 0;
+  for (const c of s) n += c < "\u0080" ? 1 : c < "\u0800" ? 2 : c < "\u{10000}" ? 3 : 4;
+  return n;
 }
 
 function splitKey(key) {

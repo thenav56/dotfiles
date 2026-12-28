@@ -30,6 +30,20 @@ import { markFill, nameBesideMark, spaceMark } from "./spaces.js";
 import { compareMachines, machineGlyph } from "./machine-icons.js";
 import { SyncCardHost, outOfSync, remoteEnabled, syncLabel, syncOf } from "./dotfiles-sync.js";
 
+// Question ids of a round sent from any desktop: each writes its own
+// `questions.answers.<device>` label (mods/questions/sync.js).
+function sentElsewhere(labels, round) {
+  const sent = new Set();
+  for (const [key, raw] of Object.entries(labels ?? {})) {
+    if (!key.startsWith("questions.answers.")) continue;
+    try {
+      const d = JSON.parse(raw);
+      if (d.round === round) for (const [id, a] of Object.entries(d.q ?? {})) if (a?.sent === true) sent.add(id);
+    } catch {}
+  }
+  return sent;
+}
+
 // Questions not yet sent in a terminal's live round; same rule as sheet-tabs-nav's Questions badge.
 function pendingQuestions(term, store) {
   const raw = term?.labels?.["questions.round"];
@@ -38,7 +52,8 @@ function pendingQuestions(term, store) {
   try { r = JSON.parse(raw); } catch {}
   if (!Array.isArray(r?.questions)) return 0;
   const saved = store[term.address]?.rounds?.find(s => s.id === r.id);
-  return r.questions.filter(q => !saved?.answers?.[q.id]?.sent).length;
+  const sent = sentElsewhere(term.labels, r.id);
+  return r.questions.filter(q => !saved?.answers?.[q.id]?.sent && !sent.has(q.id)).length;
 }
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
