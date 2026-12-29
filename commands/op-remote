@@ -31,21 +31,35 @@ Mac (1Password + Touch ID):
         - ref: op://Work/kubernetes-staging/*
           label: Staging cluster
         - tag: k8s/kubeconfig
-  The 1Password account is the Mac's: op's default, or OP_ACCOUNT in serve's
-  environment. The remote cannot choose it.
+        - ref: op://Private/github/token
+          account: my.1password.com
+  An entry covers one 1Password account: the one in its `account:`, or without
+  it the Mac's default (op's own, or OP_ACCOUNT in serve's environment). The
+  remote's --account must be spelled as in the entry (ignoring case).
 
 Remote (any shell on a host serve forwards to; the remote's own op is left
 untouched):
-  op-remote run [--env-file FILE]... [--no-masking] [--] CMD [ARG]...
-  op-remote read [-n] [-o FILE [--force]] op://vault/item/field
-  op-remote documents --tag TAG
+  op-remote run [--account A] [--env-file FILE]... [--no-masking] [--] CMD [ARG]...
+  op-remote read [--account A] [-n] [-o FILE [--force]] op://vault/item/field
+  op-remote item get ITEM --vault VAULT [--account A] [--format json]
+                     [--fields F] [--reveal]
+      as op prints it. Needs the whole item (op://vault/item/*) in the
+      allowlist, also with --fields. ITEM and VAULT as spelled there.
+  op-remote documents [--account A] --tag TAG
       every Document item with TAG, printed as JSON:
       [{"title", "vault", "id", "ok", "content_base64"}, ...]
+  eval "$(op-remote activate-shim)"
+      make `op` mean op-remote in this shell and the scripts it starts, through
+      the dotfiles' shims/op-remote/op symlink put first on PATH. Only run, read,
+      item get and documents work through it.
   Differences from op run: only --env-file references are looked up (op://
   values already in the environment pass through as-is); output is never
-  masked; env-file values override the environment.
+  masked; env-file values override the environment; OP_ACCOUNT on the remote is
+  ignored (only --account counts). For file attachments use read: run with
+  several references cannot be relied on to fetch them.
 """
 
+import base64
 import json
 import os
 import re
@@ -61,31 +75,38 @@ import threading
 import time
 
 PROTOCOL = 1
+# Sent instead when --account is used: a serve that predates --account would
+# ignore the field and answer from its default account, so it must refuse.
+PROTOCOL_ACCOUNT = 2
+PROTOCOL_ITEM = 3  # `item get`: likewise refused by a serve that predates it
 MAX_REFS = 32
 MAX_REQUEST = 64 * 1024
 MAX_CONNECTIONS = 8  # concurrent connections per serve
 READ_DEADLINE = 10  # seconds a client has to send its whole request
 APPROVAL_TIMEOUT = 60  # seconds the dialog stays up
 LOOKUP_TIMEOUT = 120  # seconds op inject (Touch ID) may take
-CLIENT_TIMEOUT = APPROVAL_TIMEOUT + LOOKUP_TIMEOUT + 30
 
 HOME = os.path.expanduser("~")
 CONFIG = os.environ.get("OP_REMOTE_CONFIG") or os.path.join(HOME, ".config", "op-remote", "allow.yaml")
 STATE = os.environ.get("OP_REMOTE_STATE") or os.path.join(HOME, ".local", "state", "op-remote")
 REMOTE_SOCK = os.environ.get("OP_REMOTE_SOCK") or os.path.join(HOME, ".op-remote.sock")
+# realpath: __file__ may be a symlink to this file, such as the shim itself.
+SHIM_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "shims", "op-remote")
 LABEL = "dev.dotfiles.op-remote"
 PLIST = os.path.join(HOME, "Library", "LaunchAgents", LABEL + ".plist")
 LOG = os.path.join(HOME, "Library", "Logs", "op-remote.log")
 SERVICE_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
 # 40 chars keeps STATE/<host>.sock well inside macOS's 104-byte socket path limit.
-HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
-QUERY_RE = re.compile(r"^[A-Za-z0-9=&_-]{1,128}$")
-TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._/:-]{0,99}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}\Z")
+QUERY_RE = re.compile(r"^[A-Za-z0-9=&_-]{1,128}\Z")
+TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._/:-]{0,99}\Z")
+ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")  # never a flag
 MAX_DOCUMENTS = 100
 DOCUMENTS_TIMEOUT = 300  # seconds for listing + downloading (incl. Touch ID)
+CLIENT_TIMEOUT = APPROVAL_TIMEOUT + max(LOOKUP_TIMEOUT, DOCUMENTS_TIMEOUT) + 30
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-REMOTE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,200}$")
+REMOTE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,200}\Z")
 
 
 class Refused(Exception):
@@ -159,38 +180,67 @@ def tag_key(tag):
     return (None, "tag", tag.lower())  # cannot collide with an op:// key (no None there)
 
 
-def match_allow(allowed, ref):
-    """The allowlist entry covering ref, as (key, label), or None."""
+def account_key(account):
+    return (account or "").lower()  # "" is the Mac's default account
+
+
+def match_allow(allowed, ref, account):
+    """The allowlist entry covering ref in this account, as (key, label), or None."""
     parts = parse_ref(ref)
-    for key in (allow_key(parts), allow_key(parts[:2])):
+    for key in ((account_key(account), allow_key(parts)), (account_key(account), allow_key(parts[:2]))):
         if key in allowed:
             return key, allowed[key]
     return None
 
 
-_ALLOW_CACHE = [None, {}]  # (mtime, size) of the file last parsed, its result
+_ALLOW_CACHE = ["", {}]  # stamp of the file last parsed (None: missing), its result
+_ALLOW_LOCK = threading.Lock()  # so a change is parsed, and its warnings logged, once
 
 
 def load_allow():
     """The allowlist, reparsed (and its warnings logged) only when the file changes."""
-    try:
-        st = os.stat(CONFIG)
-        stamp = (st.st_mtime_ns, st.st_size)
-    except FileNotFoundError:
-        stamp = None
-    if stamp is None or stamp != _ALLOW_CACHE[0]:
-        _ALLOW_CACHE[:] = [stamp, _parse_allow()]
-    return _ALLOW_CACHE[1]
+    with _ALLOW_LOCK:
+        try:
+            st = os.stat(CONFIG)
+            stamp = (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        if stamp != _ALLOW_CACHE[0]:
+            _ALLOW_CACHE[:] = [stamp, _parse_allow()]
+        return _ALLOW_CACHE[1]
+
+
+def watch_allow(hosts, last):
+    """Log every reload of the allowlist as it is saved, with what changed for
+    the served hosts. Requests do not depend on this: they reload it themselves."""
+    while True:
+        time.sleep(1)
+        now = load_allow()
+        if now is last:  # a reload always makes a new dict
+            continue
+        parts = []
+        for h in hosts:
+            old, new = set(last.get(h, {})), set(now.get(h, {}))
+            diff = ["%d %s" % (len(d), word) for d, word in ((new - old, "added"), (old - new, "removed")) if d]
+            parts.append("%s (%s; %s)" % (h, plural(len(new), "entry", "entries"), ", ".join(diff) or "none added or removed"))
+        empty = not all(now.get(h) for h in hosts)
+        log("allowlist reloaded: %s" % ", ".join(parts), "🔄", "warn" if empty else "ok")
+        last = now
 
 
 def _parse_entry(entry):
-    """(allow key, label) for one allowlist entry, or None."""
-    label = ""
+    """((account key, allow key), label) for one allowlist entry, or None."""
+    label, account = "", None
+    if isinstance(entry, dict) and "account" in entry:
+        account = entry["account"]
+        if not isinstance(account, str) or not ACCOUNT_RE.match(account):
+            return None
+        entry = {k: v for k, v in entry.items() if k != "account"}
     if isinstance(entry, dict) and set(entry) == {"tag"}:
         tag = entry["tag"]
         if not isinstance(tag, str) or not TAG_RE.match(tag):
             return None
-        return tag_key(tag), ""
+        return (account_key(account), tag_key(tag)), ""
     if isinstance(entry, dict):
         if set(entry) - {"ref", "label"}:
             return None
@@ -207,11 +257,46 @@ def _parse_entry(entry):
     parts = body.split("/")
     if (len(parts) != 2 if whole else not 2 <= len(parts) <= 4) or any(not p or p != p.strip() for p in parts):
         return None
-    return allow_key(parts), clean(label.strip(), 60)
+    return (account_key(account), allow_key(parts)), clean(label.strip(), 60)
+
+
+def paint_yaml(line):
+    """One line of log_hint's YAML, highlighted on a terminal: keys blue,
+    values green. Only colors are added, so the copied text stays the same."""
+    if not COLOR:
+        return line
+    indent, dash, key, value = re.match(r"( *)(- )?((?:ref|account|tag|(?<!.)[^ ]+):(?= |$))?(.*)", line).groups()
+    return "%s%s%s%s" % (indent, "\033[2m%s\033[0m" % dash if dash else "",
+                         "\033[34m%s\033[0m" % key if key else "", "\033[32m%s\033[0m" % value if value else "")
+
+
+def log_hint(host, entries):
+    """Print in serve's log how to allow what was just refused: the YAML to add
+    to the allowlist, without timestamps so it can be copied. Entries
+    the allowlist could not hold (e.g. a `*` in a field name) are left out."""
+    import yaml
+
+    lines = []
+    for entry in entries:
+        if not _parse_entry(entry):
+            continue
+        lines += yaml.safe_dump([entry], sort_keys=False, allow_unicode=True, width=float("inf")).splitlines()
+    if not lines:
+        return
+    # Repeating the host key would make YAML drop the host's earlier entries.
+    where = "to the existing %s: list" % host if host in load_allow() else "to the file"
+    block = "\n".join(paint_yaml(l) for l in [host + ":"] + ["  " + l for l in lines])
+    print("\nTo allow it, add %s in %s:\n\n%s\n" % (where, CONFIG, block), file=sys.stderr, flush=True)
+
+
+def ref_entry(ref, account):
+    """The allowlist entry for exactly this field."""
+    ref = ref.partition("?")[0]
+    return {"ref": ref, "account": account} if account else ref
 
 
 def _parse_allow():
-    """{host: {allow key: label}} from the allowlist YAML. Entries that do not
+    """{host: {(account key, allow key): label}} from the allowlist YAML. Entries that do not
     fit are logged and skipped, so a mistake can only grant less, never more."""
     import yaml
 
@@ -219,8 +304,12 @@ def _parse_allow():
         with open(CONFIG) as f:
             data = yaml.safe_load(f)
     except FileNotFoundError:
+        log("allowlist %s does not exist, nothing allowed" % CONFIG, "⚠️ ", "warn")
         return {}
-    except yaml.YAMLError as e:
+    except (OSError, UnicodeDecodeError) as e:
+        log("allowlist %s cannot be read, nothing allowed: %s" % (CONFIG, e), "⚠️ ", "warn")
+        return {}
+    except (yaml.YAMLError, ValueError, RecursionError) as e:  # ValueError: e.g. an impossible date
         log("allowlist %s is not valid YAML, nothing allowed: %s" % (CONFIG, e), "⚠️ ", "warn")
         return {}
     if data is None:
@@ -246,7 +335,8 @@ def _parse_allow():
             parsed = _parse_entry(entry)
             if not parsed:
                 log("allowlist: skipped %s entry %r (expected op://vault/item, op://vault/item/*, "
-                    "op://vault/item/[section/]field, {ref: ..., label: ...} or {tag: ...})" % (host, entry), "⚠️ ", "warn")
+                    "op://vault/item/[section/]field, {ref: ..., label: ...} or {tag: ...}, the last two "
+                    "optionally with account: ...)" % (host, entry), "⚠️ ", "warn")
                 continue
             keys[parsed[0]] = parsed[1]
     return allow
@@ -456,10 +546,21 @@ def run_in_pty(argv, timeout, helper=CTTY_HELPER):
     return proc.wait(), bytes(out)
 
 
-def lookup(refs):
-    """Resolve refs with a single `op inject` (one Touch ID prompt). Each value
-    sits between random markers so it can be cut out of the output exactly,
+def account_args(account):
+    return ["--account", account] if account else []
+
+
+def lookup(refs, account):
+    """Resolve refs in one op call (one Touch ID prompt). A single one goes
+    through `op read`: `op inject` can fail on file attachments (it reports the
+    item as deleted or archived). Bytes that are not UTF-8 travel as surrogate
+    escapes, which the client turns back.
+
+    Several go through `op inject`, as with `op run`. Each value sits between random markers so it can be cut out of the output exactly,
     whatever it contains and whatever else op prints."""
+    if len(refs) == 1:
+        content = capture_op(["read", "--no-newline", refs[0]] + account_args(account))
+        return {refs[0]: base64.b64decode(content).decode("utf-8", "surrogateescape")}
     nonce = secrets.token_hex(16)
     marks = ["@@op-remote-%s-%d@@" % (nonce, i) for i in range(len(refs) + 1)]
     template = "".join("%s\n{{ %s }}\n" % (marks[i], r) for i, r in enumerate(refs)) + marks[-1] + "\n"
@@ -468,7 +569,7 @@ def lookup(refs):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(template)
-        code, raw = run_in_pty([find_op(), "inject", "--in-file", path], LOOKUP_TIMEOUT)
+        code, raw = run_in_pty([find_op(), "inject", "--in-file", path] + account_args(account), LOOKUP_TIMEOUT)
     out = raw.decode("utf-8", "replace")
     if code != 0:
         # Only op's own [ERROR] lines go back: they name references, not values.
@@ -488,13 +589,14 @@ def lookup(refs):
 # items and downloads each, all in this one terminal session, so 1Password
 # asks for Touch ID once. stdin/stderr stay on the terminal; op's stdout is
 # captured in memory (never written to disk) and the result is printed as
-# JSON between the markers given in argv.
+# JSON between the markers given in argv. Arguments after the limit are passed
+# to every op call (--account).
 DOCUMENTS_HELPER = r"""
 import base64, fcntl, json, os, subprocess, sys, termios
 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-op, tag, mark, limit = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+op, tag, mark, limit, account = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5:]
 result = {"error": None, "documents": []}
-r = subprocess.run([op, "item", "list", "--categories", "Document", "--tags", tag, "--format", "json"],
+r = subprocess.run([op, "item", "list", "--categories", "Document", "--tags", tag, "--format", "json"] + account,
                    stdout=subprocess.PIPE)
 if r.returncode != 0:
     result["error"] = "op item list failed (exit %d)" % r.returncode
@@ -504,7 +606,7 @@ else:
         result["error"] = "%d documents carry this tag; the limit is %d" % (len(items), limit)
         items = []
     for it in items:
-        g = subprocess.run([op, "document", "get", it["id"]], stdout=subprocess.PIPE)
+        g = subprocess.run([op, "document", "get", it["id"]] + account, stdout=subprocess.PIPE)
         result["documents"].append({
             "id": it["id"], "title": it.get("title", ""), "vault": (it.get("vault") or {}).get("name", ""),
             "ok": g.returncode == 0,
@@ -515,10 +617,11 @@ sys.stdout.flush()
 """
 
 
-def fetch_documents(tag):
+def fetch_documents(tag, account):
     """All Document items tagged `tag`, downloaded in one 1Password session."""
     mark = "@@op-remote-%s@@" % secrets.token_hex(16)
-    code, raw = run_in_pty([find_op(), tag, mark, str(MAX_DOCUMENTS)], DOCUMENTS_TIMEOUT, DOCUMENTS_HELPER)
+    code, raw = run_in_pty([find_op(), tag, mark, str(MAX_DOCUMENTS)] + account_args(account),
+                           DOCUMENTS_TIMEOUT, DOCUMENTS_HELPER)
     out = raw.decode("utf-8", "replace")
     start = out.find(mark)
     end = out.find(mark, start + len(mark)) if start >= 0 else -1
@@ -530,6 +633,32 @@ def fetch_documents(tag):
         errors = [l.strip() for l in out[:start].splitlines() if "[ERROR]" in l]
         raise Refused(clean(errors[-1] if errors else result["error"], 300))
     return result["documents"]
+
+
+# Like DOCUMENTS_HELPER, for one op command: argv is the marker, then op and
+# its arguments; op's stdout is printed base64-encoded between markers.
+CAPTURE_HELPER = r"""
+import base64, fcntl, subprocess, sys, termios
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+mark = sys.argv[1]
+r = subprocess.run(sys.argv[2:], stdout=subprocess.PIPE)
+if r.returncode == 0:
+    sys.stdout.write("\n" + mark + base64.b64encode(r.stdout).decode() + mark + "\n")
+    sys.stdout.flush()
+sys.exit(1 if r.returncode else 0)
+"""
+
+
+def capture_op(args):
+    """What one op command prints on stdout, base64-encoded."""
+    mark = "@@op-remote-%s@@" % secrets.token_hex(16)
+    code, raw = run_in_pty([mark, find_op()] + args, LOOKUP_TIMEOUT, CAPTURE_HELPER)
+    out = raw.decode("utf-8", "replace")
+    parts = out.split(mark)
+    if code != 0 or len(parts) != 3:
+        errors = [l.strip() for l in out.splitlines() if "[ERROR]" in l]
+        raise Refused(clean(errors[-1], 300) if errors else "op %s failed (exit %d)" % (args[0], code))
+    return parts[1]
 
 
 def program_of(purpose):
@@ -573,10 +702,13 @@ def handle(conn, host):
             reply = serve_request(conn, host)
             if reply is not None:
                 try:
-                    conn.settimeout(10)
-                    conn.sendall(json.dumps(reply).encode() + b"\n")
-                except OSError:
-                    pass
+                    conn.settimeout(30)  # per chunk: a large file may take longer in all
+                    data = memoryview(json.dumps(reply).encode() + b"\n")
+                    while data:
+                        data = data[conn.send(data[:65536]):]
+                except OSError as e:
+                    if reply.get("ok"):
+                        log("%s: the answer did not get through: %s" % (host, e), "❌", "err")
     finally:
         CONNECTIONS.release()
 
@@ -589,10 +721,16 @@ def serve_request(conn, host):
         if buf is None:
             return None
         req = json.loads(buf)
-        if not isinstance(req, dict) or req.get("v") != PROTOCOL:
+        if not isinstance(req, dict) or req.get("v") not in (PROTOCOL, PROTOCOL_ACCOUNT, PROTOCOL_ITEM):
             raise Refused("protocol mismatch: update op-remote on both machines")
+        account = req.get("account")
+        if account is not None and (not isinstance(account, str) or not ACCOUNT_RE.match(account)):
+            raise Refused("bad account: %s" % clean(account, 100))
+        in_account = " in account %s" % account if account else ""
         if req.get("kind") == "documents":
-            return serve_documents(req, host)
+            return serve_documents(req, host, account, in_account)
+        if req.get("kind") == "item":
+            return serve_item(req, host, account, in_account)
         refs = req.get("refs")
         if (not isinstance(refs, list) or not 1 <= len(refs) <= MAX_REFS
                 or not all(isinstance(r, str) for r in refs)):
@@ -607,16 +745,28 @@ def serve_request(conn, host):
         labels = {r: clean(raw_labels.get(r), 60) for r in refs}
 
         started = time.monotonic()
-        log("%s asks for %s (%s) for: %s" % (host, plural(len(refs), "secret"),
-                                            ", ".join(labels[r] or r for r in refs), program_of(purpose)), "📨")
+        log("%s asks for %s (%s)%s for: %s" % (host, plural(len(refs), "secret"),
+                                              ", ".join(r + (" as " + labels[r] if labels[r] else "") for r in refs), in_account,
+                                              program_of(purpose)), "📨")
         allowed = load_allow().get(host, {})
-        item_labels = {}
+        item_labels, missing = {}, []
         for ref in refs:
-            found = match_allow(allowed, ref)
-            if not found:
-                log("%s: refused, %s is not in the allowlist" % (host, ref), "🚫", "err")
-                raise Refused("%s is not allowed for %s (allowlist on the Mac: %s)" % (ref, host, CONFIG))
-            item_labels[ref] = found[1]
+            found = match_allow(allowed, ref, account)
+            if found:
+                item_labels[ref] = found[1]
+            else:
+                missing.append(ref)
+                log("%s: refused, %s%s is not in the allowlist" % (host, ref, in_account), "🚫", "err")
+        if missing:
+            entries = []
+            for ref in missing:  # the same field with and without a ?query is one entry
+                entry = ref_entry(ref, account)
+                # A field literally named `*` would read as the whole item.
+                if entry not in entries and not ref.partition("?")[0].endswith("/*"):
+                    entries.append(entry)
+            log_hint(host, entries)
+            raise Refused("%s%s not allowed for %s (allowlist on the Mac: %s)" % (
+                ", ".join(missing), in_account + (" is" if len(missing) == 1 else " are"), host, CONFIG))
 
         if not APPROVAL.acquire(blocking=False):
             log("%s: refused, another request is waiting for approval" % host, "🚫", "err")
@@ -624,12 +774,12 @@ def serve_request(conn, host):
         try:
             log("%s: waiting for your answer in the approval dialog" % host, "🙋")
             if not approve(host, "%s asks for %s from 1Password" % (host, plural(len(refs), "secret")),
-                           purpose, cwd, "SECRETS", secrets_table(host, refs, labels, item_labels)):
+                           purpose, cwd, "SECRETS" + in_account, secrets_table(host, refs, labels, item_labels)):
                 log("%s: denied (or no answer)" % host, "⛔", "warn")
                 raise Refused("denied on the Mac")
             log("%s: approved; 1Password may ask for Touch ID" % host, "👆")
             try:
-                values = lookup(refs)
+                values = lookup(refs, account)
             except Refused as e:
                 log("%s: 1Password lookup failed: %s" % (host, e), "❌", "err")
                 raise
@@ -644,7 +794,56 @@ def serve_request(conn, host):
         return {"ok": False, "error": "bad request: %s" % e.__class__.__name__}
 
 
-def serve_documents(req, host):
+def serve_item(req, host, account, in_account):
+    """`op item get` for an item the host is allowed as a whole."""
+    vault, item = req.get("vault"), req.get("item")
+    if not isinstance(vault, str) or not isinstance(item, str) or item.startswith("-"):
+        raise Refused("expected an item and its vault")
+    whole = "op://%s/%s/*" % (vault, item)
+    # parse_ref's rules; a "/" or "?" in either name changes the parts and is refused
+    if parse_ref(whole) != [vault, item, "*"]:
+        raise Refused("unsupported vault or item name: %s" % clean(whole, 300))
+    fields, fmt = req.get("fields"), req.get("format")
+    if fields is not None and (not isinstance(fields, str) or not fields.isprintable() or not 1 <= len(fields) <= 300):
+        raise Refused("bad --fields: %s" % clean(fields, 100))
+    if fmt not in (None, "json", "human-readable"):
+        raise Refused("bad --format: %s" % clean(fmt, 100))
+    options = (["--format=" + fmt] if fmt else []) + (["--fields=" + fields] if fields else []) + (
+        ["--reveal"] if req.get("reveal") is True else [])
+    purpose = clean(req.get("purpose"), 300)
+    cwd = clean(req.get("cwd"), 200)
+    started = time.monotonic()
+    log("%s asks for the item %s%s for: %s" % (host, whole, in_account, program_of(purpose)), "📨")
+    allowed, key = load_allow().get(host, {}), (account_key(account), allow_key([vault, item]))
+    if key not in allowed:
+        log("%s: refused, the whole item %s%s is not in the allowlist" % (host, whole, in_account), "🚫", "err")
+        log_hint(host, [ref_entry(whole, account)])
+        raise Refused("the whole item %s%s is not allowed for %s (allowlist on the Mac: %s)"
+                      % (whole, in_account, host, CONFIG))
+    if not APPROVAL.acquire(blocking=False):
+        log("%s: refused, another request is waiting for approval" % host, "🚫", "err")
+        raise Refused("another request is waiting for approval on the Mac; try again")
+    try:
+        log("%s: waiting for your answer in the approval dialog" % host, "🙋")
+        name = "%s (%s)" % (allowed[key], item) if allowed[key] else item
+        rows = [[vault, name, f] for f in dict.fromkeys((fields or "every field").split(","))]
+        if not approve(host, "%s asks for a whole item from 1Password" % host, purpose, cwd, "ITEM" + in_account,
+                       table(["VAULT", "ITEM", "FIELD"], rows)):
+            log("%s: denied (or no answer)" % host, "⛔", "warn")
+            raise Refused("denied on the Mac")
+        log("%s: approved; 1Password may ask for Touch ID" % host, "👆")
+        try:
+            content = capture_op(["item", "get", item, "--vault=" + vault] + options + account_args(account))
+        except Refused as e:
+            log("%s: 1Password lookup failed: %s" % (host, e), "❌", "err")
+            raise
+    finally:
+        APPROVAL.release()
+    log("%s: sent 1 item in %.1fs" % (host, time.monotonic() - started), "✅", "ok")
+    return {"ok": True, "content_base64": content}
+
+
+def serve_documents(req, host, account, in_account):
     """Every Document item carrying a tag the host is allowed (allowlist
     `tag:` entry): one approval, then list + download in one 1Password session."""
     tag = req.get("tag")
@@ -653,22 +852,25 @@ def serve_documents(req, host):
     purpose = clean(req.get("purpose"), 300)
     cwd = clean(req.get("cwd"), 200)
     started = time.monotonic()
-    log("%s asks for all documents tagged %s for: %s" % (host, tag, program_of(purpose)), "📨")
-    if tag_key(tag) not in load_allow().get(host, {}):
-        log("%s: refused, tag %s is not in the allowlist" % (host, tag), "🚫", "err")
-        raise Refused("documents tagged %s are not allowed for %s (allowlist on the Mac: %s)" % (tag, host, CONFIG))
+    log("%s asks for all documents tagged %s%s for: %s" % (host, tag, in_account, program_of(purpose)), "📨")
+    if (account_key(account), tag_key(tag)) not in load_allow().get(host, {}):
+        log("%s: refused, tag %s%s is not in the allowlist" % (host, tag, in_account), "🚫", "err")
+        entry = {"tag": tag, "account": account} if account else {"tag": tag}
+        log_hint(host, [entry])
+        raise Refused("documents tagged %s%s are not allowed for %s (allowlist on the Mac: %s)"
+                      % (tag, in_account, host, CONFIG))
     if not APPROVAL.acquire(blocking=False):
         log("%s: refused, another request is waiting for approval" % host, "🚫", "err")
         raise Refused("another request is waiting for approval on the Mac; try again")
     try:
         log("%s: waiting for your answer in the approval dialog" % host, "🙋")
         if not approve(host, "%s asks for all 1Password documents tagged %s" % (host, tag), purpose, cwd,
-                       "DOCUMENTS", table(["CATEGORY", "TAG", "WHICH"], [["Document", tag, "every item with this tag"]])):
+                       "DOCUMENTS" + in_account, table(["CATEGORY", "TAG", "WHICH"], [["Document", tag, "every item with this tag"]])):
             log("%s: denied (or no answer)" % host, "⛔", "warn")
             raise Refused("denied on the Mac")
         log("%s: approved; 1Password may ask for Touch ID" % host, "👆")
         try:
-            documents = fetch_documents(tag)
+            documents = fetch_documents(tag, account)
         except Refused as e:
             log("%s: 1Password lookup failed: %s" % (host, e), "❌", "err")
             raise
@@ -949,6 +1151,7 @@ def serve(argv):
         paths.append(sock_path(host))
         threading.Thread(target=accept_loop, args=(srv, host), daemon=True).start()
         log("%s: listening on %s" % (host, sock_path(host).replace(HOME, "~", 1)), "👂", "dim")
+    threading.Thread(target=watch_allow, args=(hosts, allow), daemon=True).start()
     for t in tunnels:
         threading.Thread(target=t.run, daemon=True).start()
     if not tunnels:
@@ -1100,12 +1303,14 @@ def connect_mac():
     return sock
 
 
-def ask_mac(refs, purpose, labels):
-    return send_request({"v": PROTOCOL, "refs": refs, "purpose": purpose, "labels": labels,
-                         "cwd": os.getcwd()})["values"]
+def ask_mac(refs, purpose, labels, account):
+    return send_request({"refs": refs, "purpose": purpose, "labels": labels}, account)["values"]
 
 
-def send_request(req):
+def send_request(req, account):
+    req = {"v": PROTOCOL, "cwd": os.getcwd(), **req}
+    if account is not None:
+        req.update(v=max(req["v"], PROTOCOL_ACCOUNT), account=account)
     sock = connect_mac()
     sock.settimeout(CLIENT_TIMEOUT)
     buf = b""
@@ -1140,12 +1345,12 @@ def write_secret_file(path, data, force):
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         except FileExistsError:
             die("%s exists (use --force to replace it)" % path)
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
             f.write(data)
         return
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".op-remote.")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
             f.write(data)
         os.replace(tmp, path)
     except BaseException:
@@ -1153,7 +1358,15 @@ def write_secret_file(path, data, force):
         raise
 
 
-ACCOUNT_HINT = "--account is not supported: the Mac's op account is used (OP_ACCOUNT in serve's environment)"
+def is_account_flag(arg):
+    return arg == "--account" or arg.startswith("--account=")
+
+
+def take_account(args, i):
+    account, i = take_value(args, i, "--account")
+    if not ACCOUNT_RE.match(account):
+        die("not a usable account: %r (use its sign-in address, shorthand or ID)" % account, 2)
+    return account, i
 
 
 def parent_command():
@@ -1174,24 +1387,73 @@ def parent_command():
     return ""
 
 
+def own_env_removed(environ):
+    """The environment without what uv added to run this script, so that
+    `run -- python` finds the caller's python and not op-remote's."""
+    env = dict(environ)
+    own = os.path.realpath(sys.prefix)
+    if os.path.realpath(env.get("VIRTUAL_ENV") or "/") == own:
+        del env["VIRTUAL_ENV"]
+        first, sep, others = env.get("PATH", "").partition(os.pathsep)
+        if sep and os.path.realpath(first) == os.path.join(own, "bin"):
+            env["PATH"] = others
+    return env
+
+
 def client(sub, rest):
+    account = None
     if sub == "documents":
         tag = None
         j = 0
         while j < len(rest):
             if rest[j] == "--tag" or rest[j].startswith("--tag="):
                 tag, j = take_value(rest, j, "--tag")
+            elif is_account_flag(rest[j]):
+                account, j = take_account(rest, j)
             else:
                 die("documents: unsupported argument %s" % rest[j], 2)
         if not tag:
-            die("usage: op-remote documents --tag TAG", 2)
+            die("usage: op-remote documents [--account A] --tag TAG", 2)
         if not TAG_RE.match(tag):
             die("not a usable tag: %r" % tag, 2)
         by = parent_command()
-        reply = send_request({"v": PROTOCOL, "kind": "documents", "tag": tag, "cwd": os.getcwd(),
-                              "purpose": "op-remote documents --tag %s%s" % (shlex.quote(tag), "   ← " + by if by else "")})
+        reply = send_request({"kind": "documents", "tag": tag,
+                              "purpose": "op-remote documents --tag %s%s" % (shlex.quote(tag), "   ← " + by if by else "")},
+                             account)
         json.dump(reply.get("documents", []), sys.stdout)
         sys.stdout.write("\n")
+        return 0
+
+    if sub == "item":
+        usage = "usage: op-remote item get ITEM --vault VAULT [--account A] [--format json] [--fields F] [--reveal]"
+        if rest[:1] != ["get"]:
+            die("item: only `item get` is supported\n" + usage, 2)
+        req, j = {"kind": "item", "v": PROTOCOL_ITEM}, 1
+        while j < len(rest):
+            a = rest[j]
+            flag = a.split("=", 1)[0]
+            if flag in ("--vault", "--format", "--fields"):
+                value, j = take_value(rest, j, flag)
+                if flag == "--fields" and "fields" in req:
+                    value = req["fields"] + "," + value
+                req[flag[2:]] = value
+            elif a == "--reveal":
+                req["reveal"], j = True, j + 1
+            elif is_account_flag(a):
+                account, j = take_account(rest, j)
+            elif a.startswith("-"):
+                die("item get: unsupported argument %s" % a, 2)
+            elif "item" not in req:
+                req["item"], j = a, j + 1
+            else:
+                die("item get takes one item", 2)
+        if not req.get("item"):
+            die(usage, 2)
+        if not req.get("vault"):
+            die("item get needs --vault: the Mac's allowlist is by vault and item", 2)
+        by = parent_command()
+        req["purpose"] = "op " + shlex.join(["item"] + rest) + ("   ← " + by if by else "")
+        sys.stdout.buffer.write(base64.b64decode(send_request(req, account)["content_base64"]))
         return 0
 
     if sub == "read":
@@ -1205,8 +1467,8 @@ def client(sub, rest):
                 out_file, j = take_value(rest, j, "--out-file")
             elif a == "--force":
                 force, j = True, j + 1
-            elif a == "--account" or a.startswith("--account="):
-                die(ACCOUNT_HINT, 2)
+            elif is_account_flag(a):
+                account, j = take_account(rest, j)
             elif a.startswith("-"):
                 die("read: unsupported flag %s" % a, 2)
             elif ref is None:
@@ -1214,16 +1476,16 @@ def client(sub, rest):
             else:
                 die("read takes one reference", 2)
         if not ref:
-            die("usage: op-remote read [-n] [-o FILE [--force]] op://vault/item/field", 2)
+            die("usage: op-remote read [--account A] [-n] [-o FILE [--force]] op://vault/item/field", 2)
         if out_file and not force and os.path.lexists(out_file):
             die("%s exists (use --force to replace it)" % out_file)  # before asking for approval
-        value = ask_mac([ref], "op read " + ref, {ref: "→ " + out_file if out_file else "stdout"})[ref]
+        value = ask_mac([ref], "op read " + ref, {ref: "→ " + out_file if out_file else "stdout"}, account)[ref]
         data = value + ("\n" if newline else "")
         if out_file:
             write_secret_file(out_file, data, force)
             print(os.path.abspath(out_file))
         else:
-            sys.stdout.write(data)
+            sys.stdout.buffer.write(data.encode("utf-8", "surrogateescape"))
         return 0
 
     env_files, j = [], 0
@@ -1237,15 +1499,15 @@ def client(sub, rest):
             env_files.append(f)
         elif a == "--no-masking":
             j += 1
-        elif a == "--account" or a.startswith("--account="):
-            die(ACCOUNT_HINT, 2)
+        elif is_account_flag(a):
+            account, j = take_account(rest, j)
         elif a.startswith("-"):
             die("run: unsupported flag %s" % a, 2)
         else:
             break
     cmd = rest[j:]
     if not cmd:
-        die("usage: op-remote run [--env-file FILE]... -- CMD [ARG]...", 2)
+        die("usage: op-remote run [--account A] [--env-file FILE]... -- CMD [ARG]...", 2)
 
     # Only the env files' references are looked up. op:// values already in
     # the environment (e.g. exported by a shell rc for other tools) are passed
@@ -1259,14 +1521,32 @@ def client(sub, rest):
         for k, v in from_files.items():
             if v.startswith("op://"):
                 labels[v] = (labels[v] + ", " + k) if v in labels else k
-        values = ask_mac(refs, "op run -- " + shlex.join(cmd), labels)
+        values = ask_mac(refs, "op run -- " + shlex.join(cmd), labels, account)
         from_files = {k: values.get(v, v) for k, v in from_files.items()}
-    env = dict(os.environ)
+    env = own_env_removed(os.environ)
     env.update(from_files)
     try:
         os.execvpe(cmd[0], cmd, env)
     except OSError as e:
         die("%s: %s" % (cmd[0], e.strerror), 127)
+    except ValueError:  # a NUL byte
+        die("a value cannot be passed as an environment variable (binary?)")
+
+
+def activate_shim(rest):
+    """Print the shell line that puts the `op` symlink first on PATH."""
+    if rest:
+        die("usage: eval \"$(op-remote activate-shim)\"", 2)
+    if sys.platform == "darwin":
+        die("activate-shim is for the remote: serve needs the real op on the Mac")
+    link = os.path.join(SHIM_DIR, "op")
+    if not os.access(link, os.X_OK):
+        die("%s is missing or not executable" % link)
+    if sys.stdout.isatty():
+        print("op-remote: to activate, run: eval \"$(op-remote activate-shim)\"", file=sys.stderr)
+    # The shell checks its own PATH: uv prepends to the one this process sees.
+    d = shlex.quote(SHIM_DIR)
+    print('case "$PATH" in %s:*) ;; *) export PATH=%s:"$PATH" ;; esac' % (d, d))
 
 
 # ---------------------------------------------------------------- entry
@@ -1281,7 +1561,9 @@ def main():
         hosts_cmd()
     elif args[0] == "service":
         service(args[1:])
-    elif args[0] in ("run", "read", "documents"):
+    elif args[0] == "activate-shim":
+        activate_shim(args[1:])
+    elif args[0] in ("run", "read", "item", "documents"):
         sys.exit(client(args[0], args[1:]))
     else:
         die("unknown command %r (see --help)" % args[0], 2)
