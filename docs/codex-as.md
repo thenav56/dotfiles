@@ -13,7 +13,11 @@ Scripts:
   line to a temp file
 - `commands/codex-as`: a POSIX `sh` launcher that runs `codex-as.py`, then
   sources that file and execs codex. Codex replaces the launcher process, so
-  it is the terminal's foreground program rather than a child of `uv`
+  it is the terminal's foreground program rather than a child of `uv`.
+- `commands/codex-as.d/run/codex`: on Linux, in a terminal, the launcher runs
+  codex under this small script, which holds the foreground. herdr-core up to
+  0.1.23 can't name codex itself there, and Heeler lists an agent only by that
+  name. Killing only this process leaves codex running; `hc kill` ends both
 - `commands/codex-as.d/codex`: a symlink to the launcher, named `codex` so hc
   names the terminal's agent `codex` (herdr shows the Codex icon) when it
   starts codex-as, e.g. `hc run ... ~/.dotfiles/commands/codex-as.d/codex

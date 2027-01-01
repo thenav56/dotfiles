@@ -5,9 +5,11 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import pty
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -607,6 +609,45 @@ def test_launcher_execs_codex_in_its_own_process(home, launcher_env):
     assert exec_file_set == ""
     assert args == NASTY
     assert list(tmpdir.glob("codex-as.*")) == []
+
+
+@needs_uv
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc behavior")
+def test_launcher_keeps_parent_named_codex_in_a_terminal(home, launcher_env, tmp_path):
+    env, out, tmpdir = launcher_env
+    _write_config()
+    _login("a@x.org")
+    parent = tmp_path / "parent"
+    with (tmp_path / "bin" / "codex").open("a") as stub:
+        stub.write(f"{{ echo $PPID; cat /proc/$PPID/comm; readlink /proc/$PPID/cwd; }} "
+                   f"> {shlex.quote(str(parent))}\nexit 7\n")
+    master, slave = pty.openpty()
+    drain = threading.Thread(target=_drain, args=(master,), daemon=True)
+    drain.start()
+    try:
+        proc = subprocess.Popen([str(_COMMANDS / "codex-as"), "a@x.org", "--", *NASTY],
+                                env=env, cwd=tmp_path, stdin=slave, stdout=slave, stderr=slave)
+        try:
+            assert proc.wait(timeout=300) == 7
+        finally:
+            proc.kill()
+    finally:
+        os.close(slave)
+        drain.join(timeout=5)
+        os.close(master)
+    pid, _, _, *args = out.read_bytes().decode().split("\0")[:-1]
+    assert int(pid) != proc.pid
+    assert args == NASTY
+    assert parent.read_text().splitlines() == [str(proc.pid), "codex", str(tmp_path)]
+    assert list(tmpdir.glob("codex-as.*")) == []
+
+
+def _drain(fd: int) -> None:
+    try:
+        while os.read(fd, 4096):
+            pass
+    except OSError:  # every slave end is closed
+        pass
 
 
 @needs_uv

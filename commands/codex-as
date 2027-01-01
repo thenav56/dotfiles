@@ -2,7 +2,8 @@
 # codex-as: launch the Codex CLI as one of the tracked accounts.
 # codex-as.py picks the account, sets up its dir and writes the codex command
 # line and env to a temp file; this script sources it and execs codex, so codex
-# runs in this process and is the terminal's foreground program.
+# runs in this process and is the terminal's foreground program. In a Linux
+# terminal codex-as.d/run/codex stays as its parent and holds the foreground.
 
 dir=$(dirname "$(readlink -f "$0")") || exit 1
 tmp=$(mktemp "${TMPDIR:-/tmp}/codex-as.XXXXXX") || exit 1
@@ -23,4 +24,10 @@ fi
 . "$tmp"
 cleanup
 trap - EXIT INT TERM HUP
+
+# Without a terminal codex gets this process, so a signal sent to codex-as
+# reaches it.
+if [ -t 0 ] && [ -t 1 ] && [ "$(uname -s)" = Linux ]; then
+    exec "$dir/codex-as.d/run/codex" "$@"
+fi
 exec "$@"

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Runs the command it is given and stays its parent, as a process named `codex`.
+# codex-as uses it on Linux, where Codex makes its own /proc/<pid>/cwd unreadable
+# and herdr-core up to 0.1.23 then reports no foreground program. This process is
+# readable, and its name keeps the terminal from looking like an idle shell to
+# tools that reuse or close those (`claude-as herdr restore`, rex-pane-close).
+"$@"
+exit $?
