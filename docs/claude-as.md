@@ -5,8 +5,9 @@ Each account has its own `accounts/<email>/` dir, used as `CLAUDE_CONFIG_DIR`.
 Launching only sets up config. It never logs in: when an account has no
 credentials it points at `claude-as login <email>`.
 
-Script: `commands/claude-as` (a single-file `uv run --script`, deps `pyyaml`
-and `rich`).
+Script: `commands/claude-as` (a single file, deps `pyyaml` and `rich`). Its `sh`
+header has uv set up the script's environment, then execs Python, so claude
+replaces it and is the terminal's foreground program.
 
 ## Setup
 

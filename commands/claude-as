@@ -1,9 +1,23 @@
-#!/usr/bin/env -S uv run --script
+#!/bin/sh
 # /// script
 # requires-python = ">=3.11"
 # dependencies = ["pyyaml", "rich"]
 # ///
-"""claude-as — launch an interactive `claude` as one of the tracked accounts.
+# sh runs the quoted block below and Python skips it as a string. It execs the
+# script's Python, so claude ends up as the terminal's foreground program, which
+# is how Heeler recognizes an agent (`uv run` would stay as the parent). The
+# offline sync comes first because an online one needs PyPI even when the
+# environment is complete. The shebang has no quotes: macOS splits it on spaces.
+''':'
+{ uv sync -q --no-config --offline --script "$0" 2>/dev/null ||
+    uv sync -q --no-config --script "$0"; } &&
+    py=$(uv python find --no-config --script "$0") &&
+    exec "$py" "$0" "$@"
+exit
+'''
+from __future__ import annotations
+
+__doc__ = """claude-as — launch an interactive `claude` as one of the tracked accounts.
 
 Each account in `config.yaml` has a dedicated `accounts/<email>/` dir that we
 point `CLAUDE_CONFIG_DIR` at. Before
@@ -210,7 +224,6 @@ CLAUDE_CONFIG_DIR string, so `default` has its own Keychain item.
 set-default (and every launch while `default` points at the account) copies
 the newer tokens between that item and the account's item.
 """
-from __future__ import annotations
 
 import contextlib
 import fcntl

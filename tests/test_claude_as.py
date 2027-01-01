@@ -5,6 +5,7 @@ import json
 import os
 import pty
 import select
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -4310,3 +4311,23 @@ def test_herdr_needs_a_boot_id(herdr_env, monkeypatch, capsys):
     assert ca.main(["herdr", "save"]) == 1
     assert ca.main(["herdr", "restore", "--boot", "current"]) == 1
     assert "cannot read the boot id" in capsys.readouterr().err
+
+
+# --- sh header (end to end) --------------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv not on PATH")
+@pytest.mark.parametrize("split", [False, True], ids=["kernel", "macos-split"])
+def test_header_runs_the_script(tmp_path, split):
+    """Through a symlink with a space in its path, in a folder whose uv.toml uv
+    rejects. macOS splits the shebang on whitespace and ignores quotes."""
+    folder = tmp_path / "a dir"
+    folder.mkdir()
+    (folder / "uv.toml").write_text("not toml [")
+    link = folder / "claude as"
+    link.symlink_to(_path)
+    shebang = _path.open().readline()[2:].split() if split else []
+    proc = subprocess.run([*shebang, str(link), "--help"], cwd=folder, text=True,
+                          capture_output=True, timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.startswith("claude-as")
