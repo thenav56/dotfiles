@@ -1243,6 +1243,25 @@ def test_resume_as_and_force(protect_env, monkeypatch, capsys):
     assert launched == [("a@x.org", ["--resume", "abc123"])]
 
 
+def test_resume_fork_opens_a_copy_of_a_running_session(protect_env, monkeypatch, capsys):
+    launched = _pick(monkeypatch, "unused")
+    _session_file(ca.CLAUDE_HOME, 42, "abc123", procStart="7")
+    _fake_proc(ca.PROC_ROOT, 42, "7")
+    assert ca.main(["resume", "abc123"]) == 1
+    assert "--fork" in capsys.readouterr().out
+    assert ca.main(["resume", "abc123", "--fork", "--", "--model", "x"]) == 0
+    assert launched == [["--resume", "abc123", "--fork-session", "--model", "x"]]
+    assert ca.main(["resume", "abc123", "--fork", "--force-resume"]) == 2
+
+
+def test_search_fork(protect_env, monkeypatch):
+    launched = _pick(monkeypatch, "abc123")
+    assert ca.main(["search", "--fork"]) == 0
+    assert launched == [["--resume", "abc123", "--fork-session"]]
+    assert ca.main(["search", "--fork", "--list"]) == 2
+    assert ca.main(["search", "--fork", "--force-resume"]) == 2
+
+
 def test_resume_restores_archived(protect_env, monkeypatch, capsys):
     assert ca.main(["protect", "abc123"]) == 0
     data = protect_env.read_bytes()

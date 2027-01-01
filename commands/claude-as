@@ -59,7 +59,7 @@ Usage:
                                   default)
   claude-as search [--as <sel>] [--grep <pat>]
                    [--view all|active|protected|unprotected|reminders]
-                   [--list|--json] [--force-resume] [query...]
+                   [--list|--json] [--force-resume | --fork] [query...]
                    [-- <claude args>]
                                   find an old session (fzf, newest first) and
                                   resume it in its original dir, as <sel> or
@@ -68,7 +68,8 @@ Usage:
                                   case-insensitive); --list/--json print the
                                   index instead (query words filter rows);
                                   a running session is not resumed again
-                                  unless --force-resume. fzf keys: ^j/^k
+                                  unless --force-resume or --fork (see
+                                  resume). fzf keys: ^j/^k
                                   down/up, ^s cycle view all -> active ->
                                   protected -> unprotected, ^p
                                   protect/unprotect (undo on a `↩` row), ^n
@@ -98,13 +99,17 @@ Usage:
                                   The flag is remembered for --undo (newest
                                   50, at most 30 days)
   claude-as resume <id-prefix> [--as <sel> | --plain | --config-dir <dir>]
-                   [--force-resume] [-- <claude args>]
+                   [--force-resume | --fork] [-- <claude args>]
                                   resume one session without the picker (same
                                   dir change, archive restore and running
                                   check as search); --plain runs claude with
                                   no CLAUDE_CONFIG_DIR, --config-dir with that
                                   one, made absolute (via claude-custom when
-                                  on PATH); its projects/ is searched too
+                                  on PATH); its projects/ is searched too.
+                                  --fork opens a copy under a new session id
+                                  (claude's --fork-session): the original
+                                  transcript gets no new messages, so it also
+                                  works while the session is running
   claude-as backlog add --pid <pid> [--title T] [--note N] [--meta JSON]
                     [--no-kill]   put away the claude session running in
                                   <pid> or below: refused while it works or
@@ -2446,7 +2451,7 @@ JSON_KEYS = ("id", "title", "custom_title", "ai_title", "cwd", "cwd_exists",
 
 def cmd_search(*, selector: str | None, pattern: str | None, mode: str,
                query: str, passthrough: list[str], view: str = "all",
-               force_resume: bool = False) -> int:
+               force_resume: bool = False, fork: bool = False) -> int:
     """Find a session (fzf / --list / --json / --rows) and resume it in its
     cwd. The reminders view lists missed and pending reminders instead and
     resumes the picked reminder's session (which does not ack it)."""
@@ -2515,17 +2520,18 @@ def cmd_search(*, selector: str | None, pattern: str | None, mode: str,
         return 0
     if chosen.startswith(REMINDER_PREFIX):
         return resume_reminder(chosen[len(REMINDER_PREFIX):], selector=selector,
-                               passthrough=passthrough, force_resume=force_resume)
+                               passthrough=passthrough, force_resume=force_resume,
+                               fork=fork)
     # Rows may have changed in fzf (protect toggles), so look the pick up fresh.
     row = next((r for r in session_index() if r["id"] == chosen), None)
     if row is None:
         return 0
     return resume_row(row, selector=selector, passthrough=passthrough,
-                      force_resume=force_resume)
+                      force_resume=force_resume, fork=fork)
 
 
 def resume_reminder(rid: str, *, selector: str | None, passthrough: list[str],
-                    force_resume: bool = False) -> int:
+                    force_resume: bool = False, fork: bool = False) -> int:
     """Resume a reminder's session through resume_row. Without a session, or
     with one missing from the index, print its cwd and a `cd` hint; exit 1."""
     rem = next((r for r in load_reminders() if r["id"] == rid), None)
@@ -2536,7 +2542,7 @@ def resume_reminder(rid: str, *, selector: str | None, passthrough: list[str],
     row = next((r for r in session_index() if r["id"] == sid), None) if sid else None
     if row is not None:
         return resume_row(row, selector=selector, passthrough=passthrough,
-                          force_resume=force_resume)
+                          force_resume=force_resume, fork=fork)
     why = f"session {sid} not in the session index" if sid else "no session"
     console.print(f"[yellow]reminder {rid}: {why}[/yellow]", highlight=False)
     cwd = rem.get("cwd")
@@ -2550,14 +2556,17 @@ def resume_reminder(rid: str, *, selector: str | None, passthrough: list[str],
 
 
 def resume_row(row: dict, *, selector: str | None, passthrough: list[str],
-               force_resume: bool = False, launcher: dict | None = None) -> int:
+               force_resume: bool = False, fork: bool = False,
+               launcher: dict | None = None) -> int:
     """Resume one index row: refuse a running session, restore an archived-only
     one, cd into its dir, launch as `selector` or `default`, or as `launcher`
-    says when it is {"kind": "plain"} or {"kind": "config_dir", ...}."""
-    if row["active"] and not force_resume:
+    says when it is {"kind": "plain"} or {"kind": "config_dir", ...}. `fork`
+    opens a copy with a new session id, which is safe for a running session."""
+    if row["active"] and not (force_resume or fork):
         console.print(f"[yellow]already running:[/yellow] pid {row['active_pid']}, "
                       f"status {row['active_status'] or '?'}, cwd {row['cwd'] or '?'}"
-                      f" — pass --force-resume to open it anyway")
+                      f" — pass --fork to open a copy, or "
+                      f"--force-resume to open it anyway")
         return 1
     email = resolve_selector(selector, load_users()) if selector is not None else None
     if not row["live"]:
@@ -2579,7 +2588,7 @@ def resume_row(row: dict, *, selector: str | None, passthrough: list[str],
         console.print(f"[yellow]warning:[/yellow] session dir "
                       f"{row['cwd'] or '(unknown)'} no longer exists — resuming "
                       f"from {os.getcwd()}")
-    args = ["--resume", row["id"], *passthrough]
+    args = ["--resume", row["id"], *(["--fork-session"] if fork else []), *passthrough]
     if launcher and launcher.get("kind") in ("plain", "config_dir"):
         _exec_claude(args, launcher.get("config_dir"))  # execs
         return 0
@@ -2593,12 +2602,12 @@ def _search_main(args: list[str], passthrough: list[str]) -> int:
     usage = ("[red]usage:[/red] claude-as search \\[--as <sel>] \\[--grep <pat>] "
              "\\[--view all|active|protected|unprotected|reminders] "
              "\\[--list|--json] "
-             "\\[--force-resume] "
+             "\\[--force-resume | --fork] "
              "\\[query...] \\[-- <claude args>]")
     selector = pattern = preview = None
     view = "all"
     mode = "fzf"
-    force_resume = False
+    force_resume = fork = False
     query: list[str] = []
     it = iter(args)
     for arg in it:
@@ -2627,6 +2636,8 @@ def _search_main(args: list[str], passthrough: list[str]) -> int:
             mode = new
         elif arg == "--force-resume":
             force_resume = True
+        elif arg == "--fork":
+            fork = True
         elif arg.startswith("-"):
             console.print(f"[red]unknown search option:[/red] {arg}")
             console.print(usage)
@@ -2640,13 +2651,16 @@ def _search_main(args: list[str], passthrough: list[str]) -> int:
     if view == "reminders" and pattern is not None:
         console.print("[red]--grep does not apply to --view reminders[/red]")
         return 2
-    if mode != "fzf" and (selector is not None or passthrough or force_resume):
-        console.print(f"[red]--as / --force-resume / claude args only apply to the "
+    if force_resume and fork:
+        console.print("[red]--force-resume and --fork are exclusive[/red]")
+        return 2
+    if mode != "fzf" and (selector is not None or passthrough or force_resume or fork):
+        console.print(f"[red]--as / --force-resume / --fork / claude args only apply to the "
                       f"picker, not --{mode}[/red]")
         return 2
     return cmd_search(selector=selector, pattern=pattern, mode=mode,
                       query=" ".join(query), passthrough=passthrough, view=view,
-                      force_resume=force_resume)
+                      force_resume=force_resume, fork=fork)
 
 
 # --- protect / unprotect -----------------------------------------------------
@@ -3022,7 +3036,8 @@ def _protect_main(args: list[str], passthrough: list[str], *, unprotect: bool) -
 # --- resume ------------------------------------------------------------------
 
 def cmd_resume(target: str, *, selector: str | None, passthrough: list[str],
-               force_resume: bool, launcher: dict | None = None) -> int:
+               force_resume: bool, fork: bool = False,
+               launcher: dict | None = None) -> int:
     """Resume a session by id or unique prefix (no picker). With a
     config_dir launcher, transcripts in <config_dir>/projects count too."""
     rows = session_index()
@@ -3034,16 +3049,16 @@ def cmd_resume(target: str, *, selector: str | None, passthrough: list[str],
     _sync_quietly(rows)
     row = next(r for r in rows if r["id"] == sid)
     return resume_row(row, selector=selector, passthrough=passthrough,
-                      force_resume=force_resume, launcher=launcher)
+                      force_resume=force_resume, fork=fork, launcher=launcher)
 
 
 def _resume_main(args: list[str], passthrough: list[str]) -> int:
     usage = ("[red]usage:[/red] claude-as resume <id-prefix> "
              "\\[--as <sel> | --plain | --config-dir <dir>] "
-             "\\[--force-resume] \\[-- <claude args>]")
+             "\\[--force-resume | --fork] \\[-- <claude args>]")
     selector = None
     launcher = None
-    force_resume = False
+    force_resume = fork = False
     targets: list[str] = []
     it = iter(args)
     for arg in it:
@@ -3061,17 +3076,20 @@ def _resume_main(args: list[str], passthrough: list[str]) -> int:
             launcher = {"kind": "plain"}
         elif arg == "--force-resume":
             force_resume = True
+        elif arg == "--fork":
+            fork = True
         elif arg.startswith("-"):
             console.print(f"[red]unknown resume option:[/red] {arg}")
             console.print(usage)
             return 2
         else:
             targets.append(arg)
-    if len(targets) != 1 or (selector is not None and launcher is not None):
+    if (len(targets) != 1 or (selector is not None and launcher is not None)
+            or (force_resume and fork)):
         console.print(usage)
         return 2
     return cmd_resume(targets[0], selector=selector, passthrough=passthrough,
-                      force_resume=force_resume, launcher=launcher)
+                      force_resume=force_resume, fork=fork, launcher=launcher)
 
 
 # --- backlog -----------------------------------------------------------------

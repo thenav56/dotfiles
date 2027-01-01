@@ -180,6 +180,7 @@ claude-as search --json                # index rows for scripts
 claude-as search -- --model opus       # extra claude args after --
 claude-as search --view reminders      # start in the reminders view
 claude-as resume 3f2a --as Work -- --model opus   # by id or unique prefix
+claude-as resume 3f2a --fork          # open a copy, leave the original as it is
 ```
 
 Rows show age, title (`/rename` title, else AI title, else first prompt),
@@ -191,6 +192,11 @@ put) and runs `claude --resume <id>` as `--as <sel>`, or as `default` without
 <dir>` with that dir (made absolute); the id is also looked up in
 `<dir>/projects`, for transcripts stored only there. A running session is not resumed a second time (two
 writers on one transcript) unless you pass `--force-resume`.
+
+`--fork` (on `resume` and `search`) opens a copy of the conversation under a
+new session id, through claude's `--fork-session`. New messages go to the
+copy's transcript, so it also works while the original is running. Only the
+conversation is copied: both sessions work in the same folder and git checkout.
 
 `--grep` is a case-insensitive fixed-string `rg` over the top-level
 transcripts. With `--list` and `--json`, query words filter rows by substring.
